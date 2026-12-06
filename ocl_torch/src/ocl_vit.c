@@ -89,7 +89,7 @@ typedef struct {
     cl_mem Wd1, bd1, Wd2, bd2, Wd1TH, Wd2TH;
     cl_mem dWd1, dbd1, dWd2, dbd2, mWd1, vWd1, mbd1, vbd1, mWd2, vWd2, mbd2, vbd2;
     cl_mem Zd1, Ad, Gd, GdT, dAd, dAdT, dGd, dHdT, dPix, dPixT, pixOut, xb, pixF;
-    cl_kernel k_colsum, k_softmax, k_argmax, k_adam, k_glab;
+    cl_kernel k_colsum, k_softmax, k_argmax, k_adam, k_glab, k_adam16, k_splitk, k_skreduce;
     Block *L;
     int depth;
     /* patch / 位置 */
@@ -110,6 +110,12 @@ typedef struct {
     cl_mem gA, gB, gC, gD, gT, gO, gMLP, gMLP2, gMLP2T;
     cl_mem dQ, dK, dV, dQT, dKT, dVT, dEmb;
     cl_mem Ztmp, Ztmp2, LOGITS, LOSSbuf;
+    /* Split-K 部分和缓冲 */
+    cl_mem sk_buf;
+    int sk_cap;   /* 可容纳的 float 元素数 */
+    /* Adam 批量收集（减少 kernel 启动） */
+    cl_mem ag_w[512], ag_g[512], ag_m[512], ag_v[512];
+    int ag_n[512], nag;
 } VIT;
 
 static cl_mem buf(VIT* o, size_t bytes, int zero) {
@@ -162,6 +168,69 @@ static void adam(VIT* o, cl_mem w, cl_mem g, cl_mem m, cl_mem v, int n,
     set_f(o->k_adam, 8, 1e-6f); set_f(o->k_adam, 9, bc1); set_f(o->k_adam, 10, bc2);
     size_t gsz = (size_t)((n + 255) / 256 * 256);
     pEnqueueNDRangeKernel(o->q, o->k_adam, 1, NULL, &gsz, NULL, 0, NULL, NULL);
+}
+
+/* 权重梯度专用：小输出、大 K 时按 K 切分到多个工作组。 */
+static void gemm_splitk(VIT* o, cl_mem AT, cl_mem B, cl_mem C, int M, int N, int K) {
+    if (K < 256 || M > 256 || N > 256 || (M % 128) || (N % 128)) {
+        gemm(o, AT, B, C, M, N, K);
+        return;
+    }
+    int kp = 128;
+    int ns = (K + kp - 1) / kp;
+    int cap = o->sk_cap / (M * N);
+    if (cap < 1) cap = 1;
+    if (ns > cap) {
+        kp = ((K + cap - 1) / cap + 15) / 16 * 16;
+        ns = (K + kp - 1) / kp;
+    }
+    set_i(o->k_splitk, 0, M); set_i(o->k_splitk, 1, N);
+    set_i(o->k_splitk, 2, K); set_i(o->k_splitk, 3, kp);
+    set_mem(o->k_splitk, 4, AT); set_mem(o->k_splitk, 5, B); set_mem(o->k_splitk, 6, o->sk_buf);
+    size_t g[3] = {(size_t)(N / 128 * 16), (size_t)(M / 128 * 16), (size_t)ns};
+    size_t l[3] = {16, 16, 1};
+    pEnqueueNDRangeKernel(o->q, o->k_splitk, 3, NULL, g, l, 0, NULL, NULL);
+    set_i(o->k_skreduce, 0, M); set_i(o->k_skreduce, 1, N); set_i(o->k_skreduce, 2, ns);
+    set_mem(o->k_skreduce, 3, o->sk_buf); set_mem(o->k_skreduce, 4, C);
+    size_t g2[2] = {(size_t)M, (size_t)N};
+    pEnqueueNDRangeKernel(o->q, o->k_skreduce, 2, NULL, g2, NULL, 0, NULL, NULL);
+}
+
+/* 收集一组参数，最后用 adam16 批量更新。 */
+static void push_adam(VIT* o, cl_mem w, cl_mem g, cl_mem m, cl_mem v, int n,
+                      float lr, float bc1, float bc2) {
+    (void)lr; (void)bc1; (void)bc2;
+    if (o->nag >= 512) return;
+    int k = o->nag++;
+    o->ag_w[k] = w; o->ag_g[k] = g; o->ag_m[k] = m; o->ag_v[k] = v; o->ag_n[k] = n;
+}
+
+static void flush_adam(VIT* o, float lr, float bc1, float bc2) {
+    for (int base = 0; base < o->nag; base += 16) {
+        int cnt = o->nag - base;
+        if (cnt > 16) cnt = 16;
+        long total = 0;
+        for (int i = 0; i < 16; i++) {
+            int k = base + i;
+            int n = (i < cnt) ? o->ag_n[k] : 0;
+            set_i(o->k_adam16, (cl_uint)i, n);
+            total += n;
+        }
+        cl_uint a = 16;
+        for (int i = 0; i < 16; i++) {
+            int k = base + (i < cnt ? i : 0);
+            set_mem(o->k_adam16, a++, o->ag_w[k]);
+            set_mem(o->k_adam16, a++, o->ag_g[k]);
+            set_mem(o->k_adam16, a++, o->ag_m[k]);
+            set_mem(o->k_adam16, a++, o->ag_v[k]);
+        }
+        set_f(o->k_adam16, a++, lr); set_f(o->k_adam16, a++, 0.9f); set_f(o->k_adam16, a++, 0.999f);
+        set_f(o->k_adam16, a++, 1e-6f); set_f(o->k_adam16, a++, bc1); set_f(o->k_adam16, a++, bc2);
+        if (total <= 0) continue;
+        size_t gsz = (size_t)((total + 255) / 256 * 256);
+        pEnqueueNDRangeKernel(o->q, o->k_adam16, 1, NULL, &gsz, NULL, 0, NULL, NULL);
+    }
+    o->nag = 0;
 }
 static void ln_fwd(VIT* o, int rows, cl_mem X, cl_mem g, cl_mem b, cl_mem mean,
                    cl_mem rstd, cl_mem Y, cl_mem YT) {
@@ -272,6 +341,7 @@ static void backward(VIT* o, int n, float lr, int step) {
     const int M = n * c->T;
     const size_t mdp = (size_t)M * c->DP;
     const size_t mm = (size_t)M * c->MLP;
+    o->nag = 0;
 
     /* 分类头 / 自编码器 */
     if (o->mode == 0) {
@@ -315,7 +385,7 @@ static void backward(VIT* o, int n, float lr, int step) {
         cl_mem Xin = (l == 0) ? o->X0 : o->L[l - 1].X2;
         /* fc2 */
         make_ht(o, dY, o->gT, M, c->DP);
-        gemm(o, b->G, dY, b->dW[5], c->DP, c->DP, M);
+        gemm_splitk(o, b->G, dY, b->dW[5], c->DP, c->DP, M);
         colsum(o, M, c->DP, dY, b->db[5]);
         gemm(o, o->gT, b->WTH[5], o->gMLP, M, c->MLP, c->DP);
         /* gelu */
@@ -324,7 +394,7 @@ static void backward(VIT* o, int n, float lr, int step) {
         size_t gg2[2] = {(size_t)M, (size_t)c->MLP};
         pEnqueueNDRangeKernel(o->q, o->k_gelub, 2, NULL, gg2, NULL, 0, NULL, NULL);
         /* fc1 */
-        gemm(o, b->H2, o->gMLP2, b->dW[4], c->DP, c->MLP, M);
+        gemm_splitk(o, b->H2, o->gMLP2, b->dW[4], c->DP, c->MLP, M);
         colsum(o, M, c->MLP, o->gMLP2, b->db[4]);
         gemm(o, o->gMLP2T, b->WTH[4], o->gC, M, c->DP, c->MLP);
         /* ln2 */
@@ -333,7 +403,7 @@ static void backward(VIT* o, int n, float lr, int step) {
         add_h(o, dY, o->gD, o->gA, (int)mdp);   /* dXmid */
         /* proj */
         make_ht(o, o->gA, o->gT, M, c->DP);
-        gemm(o, b->O, o->gA, b->dW[3], c->DP, c->DP, M);
+        gemm_splitk(o, b->O, o->gA, b->dW[3], c->DP, c->DP, M);
         colsum(o, M, c->DP, o->gA, b->db[3]);
         gemm(o, o->gT, b->WTH[3], o->gO, M, c->DP, c->DP);
         /* attention 反向 */
@@ -345,14 +415,14 @@ static void backward(VIT* o, int n, float lr, int step) {
         make_ht(o, o->dQ, o->dQT, M, c->DP);
         make_ht(o, o->dK, o->dKT, M, c->DP);
         make_ht(o, o->dV, o->dVT, M, c->DP);
-        gemm(o, b->H1, o->dQ, b->dW[0], c->DP, c->DP, M);
+        gemm_splitk(o, b->H1, o->dQ, b->dW[0], c->DP, c->DP, M);
         colsum(o, M, c->DP, o->dQ, b->db[0]);
         gemm(o, o->dQT, b->WTH[0], o->gC, M, c->DP, c->DP);
-        gemm(o, b->H1, o->dK, b->dW[1], c->DP, c->DP, M);
+        gemm_splitk(o, b->H1, o->dK, b->dW[1], c->DP, c->DP, M);
         colsum(o, M, c->DP, o->dK, b->db[1]);
         gemm(o, o->dKT, b->WTH[1], o->gD, M, c->DP, c->DP);
         add_h(o, o->gC, o->gD, o->gC, (int)mdp);
-        gemm(o, b->H1, o->dV, b->dW[2], c->DP, c->DP, M);
+        gemm_splitk(o, b->H1, o->dV, b->dW[2], c->DP, c->DP, M);
         colsum(o, M, c->DP, o->dV, b->db[2]);
         gemm(o, o->dVT, b->WTH[2], o->gD, M, c->DP, c->DP);
         add_h(o, o->gC, o->gD, o->gC, (int)mdp);
@@ -382,29 +452,31 @@ static void backward(VIT* o, int n, float lr, int step) {
     if (step < 1) step = 1;
     const float bc1 = 1.0f - (float)pow(0.9, step), bc2 = 1.0f - (float)pow(0.999, step);
     /* Adam：patch/pos/cls/final ln/head */
-    adam(o, o->We, o->dWe, o->mWe, o->vWe, c->PD * c->DP, lr, bc1, bc2);
-    adam(o, o->be, o->dbe, o->mbe, o->vbe, c->DP, lr, bc1, bc2);
-    adam(o, o->cls, o->dcls, o->mcls, o->vcls, c->D, lr, bc1, bc2);
-    adam(o, o->pos, o->dpos, o->mpos, o->vpos, c->T * c->D, lr, bc1, bc2);
-    adam(o, o->lng, o->dlng, o->mlng, o->vlnb, c->D, lr, bc1, bc2);
-    adam(o, o->lnb, o->dlnb, o->mlng2, o->vlnb2, c->D, lr, bc1, bc2);
+    push_adam(o, o->We, o->dWe, o->mWe, o->vWe, c->PD * c->DP, lr, bc1, bc2);
+    push_adam(o, o->be, o->dbe, o->mbe, o->vbe, c->DP, lr, bc1, bc2);
+    push_adam(o, o->cls, o->dcls, o->mcls, o->vcls, c->D, lr, bc1, bc2);
+    push_adam(o, o->pos, o->dpos, o->mpos, o->vpos, c->T * c->D, lr, bc1, bc2);
+    push_adam(o, o->lng, o->dlng, o->mlng, o->vlnb, c->D, lr, bc1, bc2);
+    push_adam(o, o->lnb, o->dlnb, o->mlng2, o->vlnb2, c->D, lr, bc1, bc2);
     if (o->mode == 0) {
-        adam(o, o->Wh, o->dWh, o->mWh, o->vWh, c->DP * c->NCP, lr, bc1, bc2);
-        adam(o, o->bh, o->dbh, o->mbh, o->vbh, c->NCP, lr, bc1, bc2);
+        push_adam(o, o->Wh, o->dWh, o->mWh, o->vWh, c->DP * c->NCP, lr, bc1, bc2);
+        push_adam(o, o->bh, o->dbh, o->mbh, o->vbh, c->NCP, lr, bc1, bc2);
     } else {
-        adam(o, o->Wd1, o->dWd1, o->mWd1, o->vWd1, c->DP * o->HD, lr, bc1, bc2);
-        adam(o, o->bd1, o->dbd1, o->mbd1, o->vbd1, o->HD, lr, bc1, bc2);
-        adam(o, o->Wd2, o->dWd2, o->mWd2, o->vWd2, o->HD * o->PIXP, lr, bc1, bc2);
-        adam(o, o->bd2, o->dbd2, o->mbd2, o->vbd2, o->PIXP, lr, bc1, bc2);
+        push_adam(o, o->Wd1, o->dWd1, o->mWd1, o->vWd1, c->DP * o->HD, lr, bc1, bc2);
+        push_adam(o, o->bd1, o->dbd1, o->mbd1, o->vbd1, o->HD, lr, bc1, bc2);
+        push_adam(o, o->Wd2, o->dWd2, o->mWd2, o->vWd2, o->HD * o->PIXP, lr, bc1, bc2);
+        push_adam(o, o->bd2, o->dbd2, o->mbd2, o->vbd2, o->PIXP, lr, bc1, bc2);
     }
     for (int l = 0; l < o->depth; l++) {
         Block* b = &o->L[l];
         for (int k = 0; k < 6; k++) {
-            adam(o, b->W[k], b->dW[k], b->mW[k], b->vW[k], b->rows[k] * b->cols[k], lr, bc1, bc2);
-            adam(o, b->b[k], b->db[k], b->mb[k], b->vb[k], b->bn[k], lr, bc1, bc2);
+            push_adam(o, b->W[k], b->dW[k], b->mW[k], b->vW[k], b->rows[k] * b->cols[k], lr, bc1, bc2);
+            push_adam(o, b->b[k], b->db[k], b->mb[k], b->vb[k], b->bn[k], lr, bc1, bc2);
         }
-        for (int k = 0; k < 4; k++) adam(o, b->ln[k], b->dln[k], b->mln[k], b->vln[k], c->D, lr, bc1, bc2);
+        for (int k = 0; k < 4; k++) push_adam(o, b->ln[k], b->dln[k], b->mln[k], b->vln[k], c->D, lr, bc1, bc2);
     }
+    /* 批量执行 Adam 更新 */
+    flush_adam(o, lr, bc1, bc2);
     /* 重新生成 half 转置权重 */
     cast_w(o, o->We, o->WeTH, c->PD, c->DP);
     if (o->mode == 0) {
@@ -557,6 +629,9 @@ static VIT* create_impl(int batch, int depth, int img, int patch,
     MK(o->k_softmax, "softmax_ce_h");
     MK(o->k_argmax, "argmaxN_h");
     MK(o->k_adam, "adam_buf");
+    MK(o->k_adam16, "adam16");
+    MK(o->k_splitk, "sgemm8h_splitk");
+    MK(o->k_skreduce, "splitk_reduce");
     MK(o->k_glab, "gather_labels");
 #undef MK
 
@@ -600,6 +675,16 @@ static VIT* create_impl(int batch, int depth, int img, int patch,
 
     o->L = (Block*)calloc((size_t)depth, sizeof(Block));
     if (!o->L) return NULL;
+    int maxMN = c->DP * c->DP;
+    for (int l = 0; l < depth; l++)
+        for (int k = 0; k < 6; k++) {
+            int r = (k == 5) ? c->MLP : c->DP;
+            int cc = (k == 4) ? c->MLP : c->DP;
+            if (r <= 256 && cc <= 256 && r * cc > maxMN) maxMN = r * cc;
+        }
+    o->sk_cap = (c->T + 2) * maxMN;
+    o->sk_buf = buf(o, (size_t)o->sk_cap * 4, 0);
+    if (!o->sk_buf) return NULL;
     for (int l = 0; l < depth; l++) {
         Block* b = &o->L[l];
         for (int k = 0; k < 4; k++) {

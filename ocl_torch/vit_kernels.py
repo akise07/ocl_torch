@@ -419,5 +419,127 @@ __kernel void gelu_bwd_n(const int rows, const int N, __global const half *dG,
     dA[r * N + d] = (half)g;
     dAT[d * rows + r] = (half)g;
 }}
+
+/* 一次性更新最多 16 组参数（half），显著减少小参数带来的 kernel 启动次数。 */
+inline void adam_one16(__global half *w, __global const half *g, __global half *m,
+                       __global half *v, const int i, const float lr, const float b1,
+                       const float b2, const float eps, const float bc1, const float bc2) {{
+    const float gi = (float)g[i];
+    const float mi = b1 * (float)m[i] + (1.0f - b1) * gi;
+    const float hh = (float)v[i];
+    const float vnew = b2 * hh * hh + (1.0f - b2) * gi * gi;
+    const float hnew = sqrt(vnew);
+    m[i] = (half)mi;
+    v[i] = (half)hnew;
+    w[i] = (half)((float)w[i] - lr * (mi / bc1) / (hnew / sqrt(bc2) + eps));
+}}
+
+__kernel void adam16(
+    const int n1, const int n2, const int n3, const int n4,
+    const int n5, const int n6, const int n7, const int n8,
+    const int n9, const int n10, const int n11, const int n12,
+    const int n13, const int n14, const int n15, const int n16,
+    __global half *w1, __global const half *g1, __global half *m1, __global half *v1,
+    __global half *w2, __global const half *g2, __global half *m2, __global half *v2,
+    __global half *w3, __global const half *g3, __global half *m3, __global half *v3,
+    __global half *w4, __global const half *g4, __global half *m4, __global half *v4,
+    __global half *w5, __global const half *g5, __global half *m5, __global half *v5,
+    __global half *w6, __global const half *g6, __global half *m6, __global half *v6,
+    __global half *w7, __global const half *g7, __global half *m7, __global half *v7,
+    __global half *w8, __global const half *g8, __global half *m8, __global half *v8,
+    __global half *w9, __global const half *g9, __global half *m9, __global half *v9,
+    __global half *w10, __global const half *g10, __global half *m10, __global half *v10,
+    __global half *w11, __global const half *g11, __global half *m11, __global half *v11,
+    __global half *w12, __global const half *g12, __global half *m12, __global half *v12,
+    __global half *w13, __global const half *g13, __global half *m13, __global half *v13,
+    __global half *w14, __global const half *g14, __global half *m14, __global half *v14,
+    __global half *w15, __global const half *g15, __global half *m15, __global half *v15,
+    __global half *w16, __global const half *g16, __global half *m16, __global half *v16,
+    const float lr, const float b1, const float b2, const float eps,
+    const float bc1, const float bc2) {{
+    int i = get_global_id(0);
+    if (i < n1) {{ adam_one16(w1, g1, m1, v1, i, lr, b1, b2, eps, bc1, bc2); return; }} i -= n1;
+    if (i < n2) {{ adam_one16(w2, g2, m2, v2, i, lr, b1, b2, eps, bc1, bc2); return; }} i -= n2;
+    if (i < n3) {{ adam_one16(w3, g3, m3, v3, i, lr, b1, b2, eps, bc1, bc2); return; }} i -= n3;
+    if (i < n4) {{ adam_one16(w4, g4, m4, v4, i, lr, b1, b2, eps, bc1, bc2); return; }} i -= n4;
+    if (i < n5) {{ adam_one16(w5, g5, m5, v5, i, lr, b1, b2, eps, bc1, bc2); return; }} i -= n5;
+    if (i < n6) {{ adam_one16(w6, g6, m6, v6, i, lr, b1, b2, eps, bc1, bc2); return; }} i -= n6;
+    if (i < n7) {{ adam_one16(w7, g7, m7, v7, i, lr, b1, b2, eps, bc1, bc2); return; }} i -= n7;
+    if (i < n8) {{ adam_one16(w8, g8, m8, v8, i, lr, b1, b2, eps, bc1, bc2); return; }} i -= n8;
+    if (i < n9) {{ adam_one16(w9, g9, m9, v9, i, lr, b1, b2, eps, bc1, bc2); return; }} i -= n9;
+    if (i < n10) {{ adam_one16(w10, g10, m10, v10, i, lr, b1, b2, eps, bc1, bc2); return; }} i -= n10;
+    if (i < n11) {{ adam_one16(w11, g11, m11, v11, i, lr, b1, b2, eps, bc1, bc2); return; }} i -= n11;
+    if (i < n12) {{ adam_one16(w12, g12, m12, v12, i, lr, b1, b2, eps, bc1, bc2); return; }} i -= n12;
+    if (i < n13) {{ adam_one16(w13, g13, m13, v13, i, lr, b1, b2, eps, bc1, bc2); return; }} i -= n13;
+    if (i < n14) {{ adam_one16(w14, g14, m14, v14, i, lr, b1, b2, eps, bc1, bc2); return; }} i -= n14;
+    if (i < n15) {{ adam_one16(w15, g15, m15, v15, i, lr, b1, b2, eps, bc1, bc2); return; }} i -= n15;
+    if (i < n16) adam_one16(w16, g16, m16, v16, i, lr, b1, b2, eps, bc1, bc2);
+}}
+
+/* Split-K GEMM：把 K 维切给多个工作组，输出 float 部分和，用于“小输出、大 K”
+ * 的权重梯度（如 128×128×N，单个工作组会把整批串行算完）。 */
+__kernel __attribute__((reqd_work_group_size(16, 16, 1)))
+void sgemm8h_splitk(const int M, const int N, const int K, const int kper,
+                    __global const half *AT, __global const half *B,
+                    __global float *Cp)
+{{
+    const int tx = get_local_id(0), ty = get_local_id(1);
+    const int tid = ty * 16 + tx;
+    const int bx = get_group_id(0), by = get_group_id(1), z = get_group_id(2);
+    __local float As[KT][BS + 4];
+    __local float Bs[KT][BS + 4];
+    float acc[8][8];
+    #pragma unroll
+    for (int i = 0; i < 8; i++)
+        #pragma unroll
+        for (int j = 0; j < 8; j++) acc[i][j] = 0.0f;
+    const int ldr = tid >> 4, lc8 = tid & 15;
+    int k0 = z * kper, kend = k0 + kper;
+    if (kend > K) kend = K;
+    for (; k0 < kend; k0 += KT) {{
+        const int c = lc8 * 8;
+        const int ra = (k0 + ldr) * M + by * BS + c;
+        const int rb = (k0 + ldr) * N + bx * BS + c;
+        float4 va0 = vload_half4(0, AT + ra);
+        float4 va1 = vload_half4(0, AT + ra + 4);
+        vstore4(va0, 0, &As[ldr][c]); vstore4(va1, 0, &As[ldr][c + 4]);
+        float4 vb0 = vload_half4(0, B + rb);
+        float4 vb1 = vload_half4(0, B + rb + 4);
+        vstore4(vb0, 0, &Bs[ldr][c]); vstore4(vb1, 0, &Bs[ldr][c + 4]);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        #pragma unroll
+        for (int kk = 0; kk < KT; kk++) {{
+            float a[8], b[8];
+            #pragma unroll
+            for (int i = 0; i < 8; i++) a[i] = As[kk][tx * 8 + i];
+            #pragma unroll
+            for (int j = 0; j < 8; j++) b[j] = Bs[kk][ty * 8 + j];
+            #pragma unroll
+            for (int i = 0; i < 8; i++)
+                #pragma unroll
+                for (int j = 0; j < 8; j++) acc[i][j] += a[i] * b[j];
+        }}
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }}
+    __global float *dst = Cp + (size_t)z * M * N;
+    #pragma unroll
+    for (int i = 0; i < 8; i++)
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {{
+            const int r = by * BS + tx * 8 + i, c2 = bx * BS + ty * 8 + j;
+            dst[r * N + c2] = acc[i][j];
+        }}
+}}
+
+/* 对 Split-K 部分和做归约并写回 half。 */
+__kernel void splitk_reduce(const int M, const int N, const int ns,
+                            __global const float *Cp, __global half *C)
+{{
+    const int r = get_global_id(0), c = get_global_id(1);
+    if (r >= M || c >= N) return;
+    float s = 0.0f;
+    for (int z = 0; z < ns; z++) s += Cp[(size_t)z * M * N + r * N + c];
+    C[r * N + c] = (half)s;
+}}
 """
     return src
