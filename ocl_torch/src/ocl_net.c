@@ -70,11 +70,12 @@ typedef struct {
     cl_context ctx; cl_command_queue q;
     cl_kernel k_f2h, k_h2f, k_split, k_gemm_h, k_gemm_hf, k_h2ht;
     cl_kernel k_gather, k_glab, k_colsum, k_softmax, k_argmax, k_adam;
-    int batch, nlayers, in_real, out_real;
+    cl_kernel k_mse;
+    int batch, nlayers, in_real, out_real, loss_kind;
     Layer* L;
     cl_mem *A, *AT, *Z, *dA, *dZ, *dZT;
     cl_kernel *k_act, *k_actb;
-    cl_mem XH, XTH, XALL, YALL, IDX, X, Y, PRED, LOSS, LOGITS;
+    cl_mem XH, XTH, XALL, YALL, IDX, X, Y, PRED, LOSS, LOGITS, YF;
     int ds_n;
     float* hx;
     float* wpad;
@@ -158,6 +159,17 @@ static void k_argmax(NET* o, int M) {
     size_t g = (size_t)M;
     pEnqueueNDRangeKernel(o->q, o->k_argmax, 1, NULL, &g, NULL, 0, NULL, NULL);
 }
+/* 回归（MSE）最后一层梯度。 */
+static void k_mse(NET* o, int M) {
+    Layer* L = &o->L[o->nlayers - 1];
+    set_i(o->k_mse, 0, M); set_i(o->k_mse, 1, L->out_pad); set_i(o->k_mse, 2, L->out_real);
+    set_mem(o->k_mse, 3, o->Z[o->nlayers - 1]); set_mem(o->k_mse, 4, L->b);
+    set_mem(o->k_mse, 5, o->YF);
+    set_mem(o->k_mse, 6, o->dZ[o->nlayers - 1]); set_mem(o->k_mse, 7, o->dZT[o->nlayers - 1]);
+    set_mem(o->k_mse, 8, o->LOSS);
+    size_t g = (size_t)M;
+    pEnqueueNDRangeKernel(o->q, o->k_mse, 1, NULL, &g, NULL, 0, NULL, NULL);
+}
 static void k_adam(NET* o, cl_mem w, cl_mem gr, cl_mem m, cl_mem v, int n,
                    float lr, float bc1, float bc2) {
     set_i(o->k_adam, 0, n); set_mem(o->k_adam, 1, w); set_mem(o->k_adam, 2, gr);
@@ -223,7 +235,8 @@ static void forward_net(NET* o, int n) {
 }
 
 static void backward_net(NET* o, int n, float lr, int step) {
-    k_softmax(o, n);
+    if (o->loss_kind == 1) k_mse(o, n);
+    else k_softmax(o, n);
     for (int i = o->nlayers - 1; i >= 0; i--) {
         Layer* L = &o->L[i];
         if (i > 0) {
@@ -252,7 +265,7 @@ __declspec(dllexport) void* ocl_net_create(int batch, int nlayers, const int* di
     if (load_cl() != 0) return NULL;
     NET* o = (NET*)calloc(1, sizeof(NET));
     if (!o) return NULL;
-    o->batch = batch; o->nlayers = nlayers;
+    o->batch = batch; o->nlayers = nlayers; o->loss_kind = loss_kind;
     cl_platform_id plat; cl_uint np = 0;
     if (pGetPlatformIDs(1, &plat, &np) != 0) return NULL;
     cl_device_id dev = NULL;
@@ -293,6 +306,7 @@ __declspec(dllexport) void* ocl_net_create(int batch, int nlayers, const int* di
     MK(o->k_colsum, "colsum_h");
     MK(o->k_softmax, "softmax_ce_h");
     MK(o->k_argmax, "argmaxN_h");
+    MK(o->k_mse, "mse_grad_h");
     MK(o->k_adam, "adam_buf");
 #undef MK
 
@@ -358,6 +372,7 @@ __declspec(dllexport) void* ocl_net_create(int batch, int nlayers, const int* di
     o->PRED = buf(o, B * 4, 0);
     o->LOSS = buf(o, B * 4, 0);
     o->LOGITS = buf(o, B * (size_t)o->maxout * 4, 0);
+    o->YF = buf(o, B * (size_t)o->maxout * 4, 1);
     o->hx = (float*)calloc(B * in_pad0, 4);
     o->wpad = (float*)calloc((size_t)o->maxw, 4);
     o->bpad = (float*)calloc((size_t)o->maxb, 4);
@@ -510,6 +525,27 @@ __declspec(dllexport) int ocl_net_logits(void* h, const float* x, int n, float* 
         for (int c = 0; c < L->out_real; c++)
             out[i * L->out_real + c] = z[i * L->out_pad + c] + bp[c];
     free(z);
+    return 0;
+}
+
+/* 直接输入/目标训练一步（回归用，x/y 为真实维度，n 为 128 的倍数且 ≤batch）。 */
+__declspec(dllexport) int ocl_net_train_direct(void* h, const float* x, const float* y,
+                                               int n, float lr, int step) {
+    NET* o = (NET*)h;
+    if (!o || !x || !y || n <= 0 || n > o->batch || n % 128) return -1;
+    if (upload_x(o, x, n) != 0) return -1;
+    Layer* L = &o->L[o->nlayers - 1];
+    float* tb = (float*)calloc((size_t)n * L->out_pad, 4);
+    if (!tb) return -2;
+    for (int i = 0; i < n; i++)
+        memcpy(tb + (size_t)i * L->out_pad, y + (size_t)i * L->out_real,
+               (size_t)L->out_real * 4);
+    int e = pEnqueueWriteBuffer(o->q, o->YF, CL_TRUE, 0,
+                                (size_t)n * L->out_pad * 4, tb, 0, NULL, NULL);
+    free(tb);
+    if (e) return e;
+    forward_net(o, n);
+    backward_net(o, n, lr, step);
     return 0;
 }
 

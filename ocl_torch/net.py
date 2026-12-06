@@ -164,3 +164,84 @@ class OCLNet(nn.Module):
                 self._engine.close()
         except Exception:
             pass
+
+
+class OCLRegressor(nn.Module):
+    """回归/速度场用的 OpenCL 多层网络（MSE 损失）。
+
+    与 OCLNet 共享同一套运行时特化内核，只是最后一层用 MSE 而非 softmax。
+    训练使用“直接上传输入/目标”的接口，适合每步生成新配对的整流流训练。
+    """
+
+    def __init__(self, seq, batch_size=128):
+        super().__init__()
+        if not isinstance(seq, nn.Sequential):
+            raise TypeError("OCLRegressor 需要 nn.Sequential")
+        self.module = seq
+        self.spec = spec_from_sequential(seq)
+        self.in_dim = self.spec[0].in_dim
+        self.out_dim = self.spec[-1].out_dim
+        self.batch_size = int(batch_size)
+        self._engine = None
+        self._pushed = False
+        self._step = 0
+
+    def _ensure_engine(self):
+        if self._engine is None:
+            self._engine = NetEngine(self.spec, self.batch_size, loss_kind=1)
+            self._pushed = False
+        return self._engine
+
+    def _push(self):
+        if not self._pushed:
+            e = self._ensure_engine()
+            with torch.no_grad():
+                ws = [l.linear.weight.detach().cpu().numpy().T for l in self.spec]
+                bs = [l.linear.bias.detach().cpu().numpy() for l in self.spec]
+            e.set_weights(ws, bs)
+            self._pushed = True
+
+    @staticmethod
+    def _np(x):
+        return x.detach().cpu().numpy() if isinstance(x, torch.Tensor) else np.asarray(x)
+
+    def _pad128(self, a):
+        a = np.ascontiguousarray(self._np(a), np.float32)
+        if len(a) % 128:
+            pad = 128 - len(a) % 128
+            a = np.concatenate([a, np.zeros((pad, a.shape[1]), np.float32)], 0)
+        return a
+
+    def step(self, x, y, lr):
+        """训练一步：x/y 为 (n, dim) 的 numpy，n 会补齐到 128 的倍数。"""
+        e = self._ensure_engine()
+        self._push()
+        x = self._pad128(x)
+        y = self._pad128(y)
+        loss = 0.0
+        for i in range(0, len(x), self.batch_size):
+            xb = x[i:i + self.batch_size]
+            yb = y[i:i + self.batch_size]
+            e.reset_loss()
+            e.train_direct(xb, yb, lr, self._step)
+            self._step += 1
+            loss += e.read_loss()
+        return loss / max(1, len(x))
+
+    def velocity(self, x):
+        """前向输出（numpy），用于 Euler 采样。"""
+        e = self._ensure_engine()
+        self._push()
+        x0 = np.ascontiguousarray(self._np(x), np.float32)
+        n = len(x0)
+        xp = self._pad128(x0)
+        outs = [e.logits(xp[i:i + self.batch_size])
+                for i in range(0, len(xp), self.batch_size)]
+        return np.concatenate(outs, 0)[:n, :self.out_dim]
+
+    def __del__(self):
+        try:
+            if self._engine is not None:
+                self._engine.close()
+        except Exception:
+            pass

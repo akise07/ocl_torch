@@ -23,12 +23,12 @@
     rec = vae.reconstruct(x_test[:64])    # torch.FloatTensor  (64, 784)
     img = vae.sample(64)                  # torch.FloatTensor  (64, 784)
 """
-from .net import OCLNet
+from .net import OCLNet, OCLRegressor
 from .nn import MLP
 from .vae import VAE
-from .vit import ViT, ViTAE
+from .vit import ViT, ViTAE, RectifiedFlow
 
-__all__ = ["MLP", "VAE", "OCLNet", "ViT", "ViTAE"]
+__all__ = ["MLP", "VAE", "OCLNet", "OCLRegressor", "ViT", "ViTAE", "RectifiedFlow"]
 __version__ = "0.5.0"
 
 

@@ -1,8 +1,8 @@
-"""在 Olivetti 人脸上训练 ocl_torch 的 ViT 自编码器（重建 + 生成）。
+"""在 Olivetti 人脸上训练 ocl_torch 的空间隐变量自编码器 + 整流流先验。
 
-编码器复用 C + OpenCL 的 ViT（运行时按维度生成内核），取 CLS 作为 64 维隐向量；
-解码器为 Linear(64,256)+GELU+Linear(256,4096)。训练用 MSE。
-生成：在训练集隐向量之间插值后解码，输出 64x64 人脸。
+编码器复用 C + OpenCL 的 ViT，取每个 8×8 patch token 投影成 16 维隐变量
+（8×8×16 空间隐空间）；解码器逐 patch 重建，避免全局 MLP 的低频条带。
+先验用 Rectified Flow：从高斯噪声出发，Euler 少步积分生成新隐变量再解码。
 """
 import os
 import time
@@ -12,10 +12,12 @@ import torch
 from PIL import Image
 from sklearn.datasets import fetch_olivetti_faces
 
-from ocl_torch import ViTAE
+from ocl_torch import ViTAE, RectifiedFlow
 
 IMG = 64
 EPOCHS = int(os.getenv("EPOCHS", "3000"))
+FLOW_EPOCHS = int(os.getenv("FLOW_EPOCHS", "3000"))
+STEPS = int(os.getenv("STEPS", "24"))
 
 
 def save_grid(faces, nrow, path):
@@ -46,11 +48,26 @@ def main() -> None:
     model.fit(x, epochs=EPOCHS, lr=1e-3, verbose=True)
     print(f"训练完成，用时 {time.time() - t0:.1f}s")
 
+    ae_ckpt = os.path.join(root, "faces_vitae_ae.pt")
+    model.save(ae_ckpt)
+    print(f"已保存重建模型 {ae_ckpt}")
+
     recon = model.reconstruct(x[:40]).numpy()
     mse = float(((recon - x[:40]) ** 2).mean())
     print(f"重建 MSE {mse:.5f}")
 
-    samples = model.sample(60, seed=1).numpy()
+    # 编码全部训练数据，标准化后训练整流流先验
+    lat = model.encode(x).numpy()
+    mean, std = model.latent_stats()
+    latn = ((lat - mean) / std).astype(np.float32)
+    print(f"隐变量 {lat.shape}")
+
+    t1 = time.time()
+    flow = RectifiedFlow(dim=lat.shape[1], hidden=512, tfeat=16, batch_size=128)
+    flow.fit(latn, epochs=FLOW_EPOCHS, lr=1e-3, seed=0)
+    print(f"整流流训练完成，用时 {time.time() - t1:.1f}s")
+
+    samples = model.sample(flow, 60, steps=STEPS, seed=1).numpy()
     save_grid(np.concatenate([x[:40], recon], 0), 10,
               os.path.join(root, "faces_vitae_recon.png"))
     save_grid(samples, 10, os.path.join(root, "faces_vitae_sample.png"))

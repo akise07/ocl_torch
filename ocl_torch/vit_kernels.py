@@ -23,6 +23,11 @@ def build_source(cfg):
 #define NC {cfg['NC']}
 #define NCP {cfg['NCP']}
 #define PIXP {cfg['PIXP']}
+#define LATD {cfg.get('LATD', 16)}
+#define LATP {cfg.get('LATP', 128)}
+#define NLP {cfg.get('NLP', ((9 * cfg.get('LATD', 16) + 127) // 128 * 128))}
+#define OP {cfg.get('OP', 16)}
+#define PDP {cfg.get('PDP', ((cfg['PD'] + 127) // 128 * 128))}
 
 /* half 行矩阵 -> half 转置矩阵。 */
 __kernel void make_ht(const int rows, const int cols, __global const half *src,
@@ -540,6 +545,193 @@ __kernel void splitk_reduce(const int M, const int N, const int ns,
     float s = 0.0f;
     for (int z = 0; z < ns; z++) s += Cp[(size_t)z * M * N + r * N + c];
     C[r * N + c] = (half)s;
+}}
+
+/* VAE 重参数化：z = mu + sigma * eps，eps 用 (seed,i,d) 哈希生成近似 N(0,1)。
+ * sigma=0 时退化为拷贝 mu（推理/重建用）。 */
+__kernel void cls_reparam(const int nB, const int nD, const int nDP, const float sigma,
+                          const uint seed, __global const half *mu,
+                          __global half *z, __global half *zT)
+{{
+    const int i = get_global_id(0), d = get_global_id(1);
+    if (i >= nB || d >= nDP) return;
+    half v = (half)0;
+    if (d < nD) {{
+        const float m = (float)mu[i * nDP + d];
+        float e = 0.0f;
+        if (sigma > 0.0f) {{
+            uint h = (uint)(i) * 1973u + (uint)(d) * 9277u + seed * 26699u + 1u;
+            float u = 0.0f;
+            for (int k = 0; k < 4; k++) {{
+                h = h * 1664525u + 1013904223u;
+                u += (float)(h >> 8) * (1.0f / 16777216.0f);
+            }}
+            e = (u - 2.0f) * 1.7320508f;   /* 均值 0、方差 1 的近似高斯 */
+        }}
+        v = (half)(m + sigma * e);
+    }}
+    z[i * nDP + d] = v;
+    zT[d * nB + i] = v;
+}}
+
+/* KL(N(mu,sigma^2) || N(0,sigma^2)) 对 mu 的梯度：coef*mu 累加到 dmu。 */
+__kernel void kl_grad(const int nB, const int nD, const int nDP, const float coef,
+                      __global half *dmu, __global const half *mu)
+{{
+    const int i = get_global_id(0), d = get_global_id(1);
+    if (i >= nB || d >= nD) return;
+    float g = (float)dmu[i * nDP + d] + coef * (float)mu[i * nDP + d];
+    dmu[i * nDP + d] = (half)g;
+}}
+
+/* ---- 空间隐变量自编码器 ---- */
+
+/* 取 patch token（跳过 CLS）成连续行矩阵与转置，供逐 token 投影/解码。 */
+__kernel void gather_patch_tok(const int B, __global const half *Y,
+                               __global half *PTOK, __global half *PTOKT) {{
+    const int r = get_global_id(0), d = get_global_id(1);
+    if (r >= B * NP || d >= DP) return;
+    const int b = r / NP, p = r % NP;
+    const half v = Y[(b * T + p + 1) * DP + d];
+    PTOK[r * DP + d] = v;
+    PTOKT[d * (B * NP) + r] = v;
+}}
+
+/* 把隐变量梯度散射回 token 梯度矩阵的 patch 行（CLS 行保持 0）。 */
+__kernel void scatter_patch_grad(const int B, __global const half *dPT,
+                                 __global half *dY) {{
+    const int r = get_global_id(0), d = get_global_id(1);
+    if (r >= B * NP || d >= DP) return;
+    const int b = r / NP, p = r % NP;
+    dY[(b * T + p + 1) * DP + d] = dPT[r * DP + d];
+}}
+
+/* 3×3 邻域拼装：每个 token 收集自身及周围 8 个 token 的隐变量（越界补 0）。
+ * 解码器据此感知邻域，避免逐 patch 独立解码产生的棋盘格接缝。 */
+__kernel void gather_nbr(const int B, __global const half *LAT,
+                         __global half *NB, __global half *NBT) {{
+    const int r = get_global_id(0), c = get_global_id(1);
+    if (r >= B * NP || c >= NLP) return;
+    half v = (half)0;
+    if (c < 9 * LATD) {{
+        const int n = c / LATD, d = c % LATD;
+        const int dh = n / 3 - 1, dw = n % 3 - 1;
+        const int b = r / NP, p = r % NP;
+        const int qh = p / GRID + dh, qw = p % GRID + dw;
+        if (qh >= 0 && qh < GRID && qw >= 0 && qw < GRID)
+            v = LAT[(b * NP + qh * GRID + qw) * LATP + d];
+    }}
+    NB[r * NLP + c] = v;
+    NBT[c * (B * NP) + r] = v;
+}}
+
+/* 邻域拼装反向：把 dNB 按 3×3 邻域累加回 dLAT（按目标位置 gather，无竞争）。 */
+__kernel void back_nbr(const int B, __global const half *dNB, __global half *dLAT) {{
+    const int r = get_global_id(0), d = get_global_id(1);
+    if (r >= B * NP || d >= LATP) return;
+    if (d >= LATD) {{ dLAT[r * LATP + d] = (half)0; return; }}
+    const int b = r / NP, p = r % NP;
+    const int gh = p / GRID, gw = p % GRID;
+    float s = 0.0f;
+    for (int dh = -1; dh <= 1; dh++) {{
+        for (int dw = -1; dw <= 1; dw++) {{
+            const int ph = gh - dh, pw = gw - dw;
+            if (ph >= 0 && ph < GRID && pw >= 0 && pw < GRID) {{
+                const int n = (dh + 1) * 3 + (dw + 1);
+                s += (float)dNB[(b * NP + ph * GRID + pw) * NLP + n * LATD + d];
+            }}
+        }}
+    }}
+    dLAT[r * LATP + d] = (half)s;
+}}
+
+/* 逐 patch 解码结果拼回整图（每张图像素全被覆盖）。 */
+__kernel void patch_to_pix(const int B, __global const half *PO,
+                           __global half *PIXOUT) {{
+    const int r = get_global_id(0), k = get_global_id(1);
+    if (r >= B * NP || k >= PD) return;
+    const int b = r / NP, p = r % NP;
+    const int gh = p / GRID, gw = p % GRID;
+    const int ph = k / PT, pw = k % PT;
+    const int pix = (gh * PT + ph) * IMG + (gw * PT + pw);
+    PIXOUT[b * PIXP + pix] = PO[r * PDP + k];
+}}
+
+/* 重叠解码：每个 token 输出 OP×OP 块，以 PT 为步长叠放并取平均。
+ * OP=2*PT，相邻块重叠一半，块边界被加权融合，消除方块接缝。 */
+__kernel void overlap_gather(const int B, __global const half *PO,
+                             __global half *PIXOUT) {{
+    const int b = get_global_id(0), y = get_global_id(1), x = get_global_id(2);
+    if (b >= B || y >= IMG || x >= IMG) return;
+    const int y0 = y / PT, x0 = x / PT;
+    float s = 0.0f; int cnt = 0;
+    for (int dh = 0; dh < 2; dh++) {{
+        const int gh = y0 - dh;
+        if (gh < 0 || gh >= GRID) continue;
+        const int ly = y - gh * PT;
+        if (ly < 0 || ly >= OP) continue;
+        for (int dw = 0; dw < 2; dw++) {{
+            const int gw = x0 - dw;
+            if (gw < 0 || gw >= GRID) continue;
+            const int lx = x - gw * PT;
+            if (lx < 0 || lx >= OP) continue;
+            s += (float)PO[(b * NP + gh * GRID + gw) * PDP + ly * OP + lx];
+            cnt++;
+        }}
+    }}
+    PIXOUT[b * PIXP + y * IMG + x] = (half)(cnt ? s / cnt : 0.0f);
+}}
+
+/* 重叠解码反向：整图梯度按覆盖次数平均，回填每个 token 的 OP×OP 块。 */
+__kernel void overlap_back(const int B, __global const half *dPIX,
+                           __global half *dPO, __global half *dPOT) {{
+    const int t = get_global_id(0), l = get_global_id(1);
+    if (t >= B * NP || l >= PDP) return;
+    float g = 0.0f;
+    if (l < OP * OP) {{
+        const int ly = l / OP, lx = l % OP;
+        const int b = t / NP, p = t % NP;
+        const int gh = p / GRID, gw = p % GRID;
+        const int y = gh * PT + ly, x = gw * PT + lx;
+        if (y < IMG && x < IMG) {{
+            const int cy = 1 + (y >= PT ? 1 : 0);
+            const int cx = 1 + (x >= PT ? 1 : 0);
+            g = (float)dPIX[b * PIXP + y * IMG + x] / (float)(cy * cx);
+        }}
+    }}
+    dPO[t * PDP + l] = (half)g;
+    dPOT[l * (B * NP) + t] = (half)g;
+}}
+
+/* 逐 patch MSE 与梯度；loss 每个 patch 行累加一次，按 batch 样本求和。 */
+__kernel void mse_grad_patch(const int MP, __global const half *po,
+                             __global const half *tgt, __global half *d,
+                             __global half *dT, __global float *loss) {{
+    const int r = get_global_id(0), c = get_global_id(1);
+    if (r >= MP || c >= PDP) return;
+    float g = 0.0f;
+    if (c < PD) {{
+        float e = (float)po[r * PDP + c] - (float)tgt[r * PD + c];
+        g = 2.0f * e / (float)(MP * PD);
+    }}
+    d[r * PDP + c] = (half)g;
+    dT[c * MP + r] = (half)g;
+    if (c == 0) {{
+        float s = 0.0f;
+        for (int k = 0; k < PD; k++) {{
+            float e = (float)po[r * PDP + k] - (float)tgt[r * PD + k];
+            s += e * e;
+        }}
+        loss[r] += s / (float)PD;
+    }}
+}}
+
+/* 打包编码结果：MP×LATP -> (B·NP)×LATD，float 输出。 */
+__kernel void pack_latent(const int MP, __global const half *LAT,
+                          __global float *out) {{
+    const int r = get_global_id(0), d = get_global_id(1);
+    if (r >= MP || d >= LATD) return;
+    out[r * LATD + d] = (float)LAT[r * LATP + d];
 }}
 """
     return src

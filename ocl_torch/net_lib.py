@@ -43,6 +43,9 @@ def _load():
     lib.ocl_net_train_step_idx.restype = ctypes.c_int
     lib.ocl_net_train_step_idx.argtypes = [ctypes.c_void_p, ip, ctypes.c_int,
                                            ctypes.c_float, ctypes.c_int]
+    lib.ocl_net_train_direct.restype = ctypes.c_int
+    lib.ocl_net_train_direct.argtypes = [ctypes.c_void_p, fp, fp, ctypes.c_int,
+                                         ctypes.c_float, ctypes.c_int]
     lib.ocl_net_predict_idx.restype = ctypes.c_int
     lib.ocl_net_predict_idx.argtypes = [ctypes.c_void_p, ip, ctypes.c_int, ip]
     lib.ocl_net_predict.restype = ctypes.c_int
@@ -70,7 +73,7 @@ def _cat(arrays):
 class NetEngine:
     """按层规格在运行时编译的 OpenCL 网络引擎。"""
 
-    def __init__(self, layers, batch_size=2048):
+    def __init__(self, layers, batch_size=2048, loss_kind=0):
         if batch_size % 128:
             raise ValueError("batch_size 必须是 128 的倍数")
         self.layers = layers
@@ -83,7 +86,7 @@ class NetEngine:
             batch_size, len(layers),
             self._dims.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
             self._acts.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
-            0, src)
+            int(loss_kind), src)
         if not self._h:
             raise RuntimeError("OpenCL 网络编译/初始化失败（见上方 build log）")
         self._w_n = int(sum(l.in_dim * l.out_dim for l in layers))
@@ -140,6 +143,16 @@ class NetEngine:
             len(idx), float(lr), int(step))
         if rc:
             raise RuntimeError(f"train_step_idx 失败: {rc}")
+
+    def train_direct(self, x, y, lr, step):
+        x = _f32(x)
+        y = _f32(y)
+        fp = ctypes.POINTER(ctypes.c_float)
+        rc = _load().ocl_net_train_direct(
+            self._h, x.ctypes.data_as(fp), y.ctypes.data_as(fp),
+            len(x), float(lr), int(step))
+        if rc:
+            raise RuntimeError(f"train_direct 失败: {rc}")
 
     def predict_idx(self, idx):
         out = np.zeros(len(idx), np.int32)

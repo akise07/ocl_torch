@@ -60,6 +60,13 @@ static int load_cl(void) {
 }
 
 #define HALF 2
+/* VAE 隐空间：重参数噪声标准差与 KL 权重（β-VAE，固定方差）。 */
+#define VAE_SIGMA 0.5f
+#define VAE_BETA 3e-5f
+/* 空间隐变量：每个 8×8 patch token 投影到 LATD 维（GEMM 要求 N 对齐 128）。
+ * 解码每个 token 输出 OP×OP 的块，以 8 为步长重叠叠放并平均。 */
+#define AE_LAT 16
+#define AE_OP 16
 
 typedef struct {
     int B, IMG, P, G, NP, PD, T, D, DP, H, DH, MLP, NC, NCP;
@@ -85,11 +92,16 @@ typedef struct {
     cl_kernel k_epg, k_pwg;
     cl_kernel k_gpix, k_mse, k_geluN, k_gelubN;
     /* 自编码器模式 */
-    int mode, PIX, PIXP, HD;
+    int mode, PIX, PIXP, HD, LATD, LATP, NLP, PDP;
     cl_mem Wd1, bd1, Wd2, bd2, Wd1TH, Wd2TH;
     cl_mem dWd1, dbd1, dWd2, dbd2, mWd1, vWd1, mbd1, vbd1, mWd2, vWd2, mbd2, vbd2;
+    cl_mem Wlat, blat, WlatTH, dWlat, dblat, mWlat, vWlat, mblat, vblat;
     cl_mem Zd1, Ad, Gd, GdT, dAd, dAdT, dGd, dHdT, dPix, dPixT, pixOut, xb, pixF;
+    cl_mem LAT, LATT, dLAT, dLATT, PT, PTT, dPT, dPatch, dPatchT, patchOut;
+    cl_mem NB, NBT, dNB;
     cl_kernel k_colsum, k_softmax, k_argmax, k_adam, k_glab, k_adam16, k_splitk, k_skreduce;
+    cl_kernel k_reparam, k_klgrad;
+    cl_kernel k_gptpat, k_scatpat, k_patpix, k_msepat, k_packlat, k_gnbr, k_bnbr, k_ovg, k_ovb;
     Block *L;
     int depth;
     /* patch / 位置 */
@@ -102,9 +114,14 @@ typedef struct {
     cl_mem meanF, rstdF;
     /* 数据 */
     cl_mem XALL, YALL, IDX, XDIR, IDX0, Y, PRED, LOSS;
-    int ds_n;
+    int ds_n, loss_n;
     /* token 级缓存 */
     cl_mem X0, X0T, Xpatch, XpatchT, emb, Yf, YfT, CLS, CLST;
+    /* VAE 重参数后的隐向量 */
+    cl_mem ZC, ZCT;
+    float vae_sigma;   /* 训练时重参数噪声标准差；0 表示确定性 */
+    float vae_coef;    /* KL 梯度系数 = beta / sigma^2 */
+    uint32_t vae_seed;
     cl_mem Zc, dZc, dZcT, dCLS, dCLST, dYf, gBT;
     /* 反向临时 */
     cl_mem gA, gB, gC, gD, gT, gO, gMLP, gMLP2, gMLP2T;
@@ -320,14 +337,27 @@ static void forward(VIT* o, int n) {
     if (o->mode == 0) {
         gemm(o, o->CLST, o->Wh, o->Zc, n, c->NCP, c->DP);
     } else {
-        gemm(o, o->CLST, o->Wd1, o->Zd1, n, o->HD, c->DP);
-        set_i(o->k_geluN, 0, n); set_i(o->k_geluN, 1, o->HD);
+        /* 空间隐变量：跳过 CLS，取 patch token -> 线性投影 -> 逐 patch 解码。
+         * 每个 patch 只由自身 token 重建，避免全局 MLP 的低频补偿条带。 */
+        const int MP = n * c->NP;
+        set_i(o->k_gptpat, 0, n); set_mem(o->k_gptpat, 1, o->Yf);
+        set_mem(o->k_gptpat, 2, o->PT); set_mem(o->k_gptpat, 3, o->PTT);
+        size_t gp[2] = {(size_t)MP, (size_t)c->DP};
+        pEnqueueNDRangeKernel(o->q, o->k_gptpat, 2, NULL, gp, NULL, 0, NULL, NULL);
+        gemm(o, o->PTT, o->Wlat, o->LAT, MP, o->LATP, c->DP);
+        make_ht(o, o->LAT, o->LATT, MP, o->LATP);
+        gemm(o, o->LATT, o->Wd1, o->Zd1, MP, o->HD, o->LATP);
+        set_i(o->k_geluN, 0, MP); set_i(o->k_geluN, 1, o->HD);
         set_mem(o->k_geluN, 2, o->Zd1); set_mem(o->k_geluN, 3, o->bd1);
         set_mem(o->k_geluN, 4, o->Ad); set_mem(o->k_geluN, 5, o->Gd);
         set_mem(o->k_geluN, 6, o->GdT);
-        size_t gd[2] = {(size_t)n, (size_t)o->HD};
+        size_t gd[2] = {(size_t)MP, (size_t)o->HD};
         pEnqueueNDRangeKernel(o->q, o->k_geluN, 2, NULL, gd, NULL, 0, NULL, NULL);
-        gemm(o, o->GdT, o->Wd2, o->pixOut, n, o->PIXP, o->HD);
+        gemm(o, o->GdT, o->Wd2, o->patchOut, MP, o->PDP, o->HD);
+        set_i(o->k_ovg, 0, n);
+        set_mem(o->k_ovg, 1, o->patchOut); set_mem(o->k_ovg, 2, o->pixOut);
+        size_t gpp[3] = {(size_t)n, (size_t)c->IMG, (size_t)c->IMG};
+        pEnqueueNDRangeKernel(o->q, o->k_ovg, 3, NULL, gpp, NULL, 0, NULL, NULL);
     }
 }
 
@@ -354,26 +384,45 @@ static void backward(VIT* o, int n, float lr, int step) {
         colsum(o, n, c->NCP, o->dZc, o->dbh);
         gemm(o, o->dZcT, o->WhTH, o->dCLS, n, c->DP, c->NCP);
     } else {
-        set_i(o->k_mse, 0, n); set_mem(o->k_mse, 1, o->pixOut); set_mem(o->k_mse, 2, o->xb);
-        set_mem(o->k_mse, 3, o->dPix); set_mem(o->k_mse, 4, o->dPixT); set_mem(o->k_mse, 5, o->LOSS);
+        /* 逐 patch 解码反向：MSE -> W2 -> GELU -> W1 -> 隐投影 -> token 梯度 */
+        const int MP = n * c->NP;
+        /* 整图 MSE -> 重叠解码反向 -> 每个 token 的 OP×OP 梯度 */
+        set_i(o->k_mse, 0, n); set_mem(o->k_mse, 1, o->pixOut);
+        set_mem(o->k_mse, 2, o->xb); set_mem(o->k_mse, 3, o->dPix);
+        set_mem(o->k_mse, 4, o->dPixT); set_mem(o->k_mse, 5, o->LOSS);
         size_t gm[2] = {(size_t)n, (size_t)o->PIXP};
         pEnqueueNDRangeKernel(o->q, o->k_mse, 2, NULL, gm, NULL, 0, NULL, NULL);
-        gemm(o, o->Gd, o->dPix, o->dWd2, o->HD, o->PIXP, n);
-        colsum(o, n, o->PIXP, o->dPix, o->dbd2);
-        gemm(o, o->dPixT, o->Wd2TH, o->dGd, n, o->HD, o->PIXP);
-        set_i(o->k_gelubN, 0, n); set_i(o->k_gelubN, 1, o->HD);
+        set_i(o->k_ovb, 0, n); set_mem(o->k_ovb, 1, o->dPix);
+        set_mem(o->k_ovb, 2, o->dPatch); set_mem(o->k_ovb, 3, o->dPatchT);
+        size_t gob[2] = {(size_t)MP, (size_t)o->PDP};
+        pEnqueueNDRangeKernel(o->q, o->k_ovb, 2, NULL, gob, NULL, 0, NULL, NULL);
+        gemm_splitk(o, o->Gd, o->dPatch, o->dWd2, o->HD, o->PDP, MP);
+        colsum(o, MP, o->PDP, o->dPatch, o->dbd2);
+        gemm(o, o->dPatchT, o->Wd2TH, o->dGd, MP, o->HD, o->PDP);
+        set_i(o->k_gelubN, 0, MP); set_i(o->k_gelubN, 1, o->HD);
         set_mem(o->k_gelubN, 2, o->dGd); set_mem(o->k_gelubN, 3, o->Ad);
         set_mem(o->k_gelubN, 4, o->dAd); set_mem(o->k_gelubN, 5, o->dAdT);
-        size_t gb2[2] = {(size_t)n, (size_t)o->HD};
+        size_t gb2[2] = {(size_t)MP, (size_t)o->HD};
         pEnqueueNDRangeKernel(o->q, o->k_gelubN, 2, NULL, gb2, NULL, 0, NULL, NULL);
-        gemm(o, o->CLS, o->dAd, o->dWd1, c->DP, o->HD, n);
-        colsum(o, n, o->HD, o->dAd, o->dbd1);
-        gemm(o, o->dAdT, o->Wd1TH, o->dCLS, n, c->DP, o->HD);
+        gemm_splitk(o, o->LAT, o->dAd, o->dWd1, o->LATP, o->HD, MP);
+        colsum(o, MP, o->HD, o->dAd, o->dbd1);
+        gemm(o, o->dAdT, o->Wd1TH, o->dLAT, MP, o->LATP, o->HD);
+        gemm_splitk(o, o->PT, o->dLAT, o->dWlat, c->DP, o->LATP, MP);
+        colsum(o, MP, o->LATP, o->dLAT, o->dblat);
+        make_ht(o, o->dLAT, o->dLATT, MP, o->LATP);
+        gemm(o, o->dLATT, o->WlatTH, o->dPT, MP, c->DP, o->LATP);
     }
     zero_buf(o, o->dYf, mdp * HALF);
-    set_i(o->k_scls, 0, n); set_mem(o->k_scls, 1, o->dCLS); set_mem(o->k_scls, 2, o->dYf);
-    size_t gsc[2] = {(size_t)n, (size_t)c->DP};
-    pEnqueueNDRangeKernel(o->q, o->k_scls, 2, NULL, gsc, NULL, 0, NULL, NULL);
+    if (o->mode == 0) {
+        set_i(o->k_scls, 0, n); set_mem(o->k_scls, 1, o->dCLS); set_mem(o->k_scls, 2, o->dYf);
+        size_t gsc[2] = {(size_t)n, (size_t)c->DP};
+        pEnqueueNDRangeKernel(o->q, o->k_scls, 2, NULL, gsc, NULL, 0, NULL, NULL);
+    } else {
+        set_i(o->k_scatpat, 0, n); set_mem(o->k_scatpat, 1, o->dPT);
+        set_mem(o->k_scatpat, 2, o->dYf);
+        size_t gsc2[2] = {(size_t)n * c->NP, (size_t)c->DP};
+        pEnqueueNDRangeKernel(o->q, o->k_scatpat, 2, NULL, gsc2, NULL, 0, NULL, NULL);
+    }
     /* final LN 反向 */
     cl_mem Xlast = o->depth ? o->L[o->depth - 1].X2 : o->X0;
     ln_bwd(o, M, o->dYf, Xlast, o->lng, o->meanF, o->rstdF, o->gB, o->gBT);
@@ -462,10 +511,12 @@ static void backward(VIT* o, int n, float lr, int step) {
         push_adam(o, o->Wh, o->dWh, o->mWh, o->vWh, c->DP * c->NCP, lr, bc1, bc2);
         push_adam(o, o->bh, o->dbh, o->mbh, o->vbh, c->NCP, lr, bc1, bc2);
     } else {
-        push_adam(o, o->Wd1, o->dWd1, o->mWd1, o->vWd1, c->DP * o->HD, lr, bc1, bc2);
+        push_adam(o, o->Wlat, o->dWlat, o->mWlat, o->vWlat, c->DP * o->LATP, lr, bc1, bc2);
+        push_adam(o, o->blat, o->dblat, o->mblat, o->vblat, o->LATP, lr, bc1, bc2);
+        push_adam(o, o->Wd1, o->dWd1, o->mWd1, o->vWd1, o->LATP * o->HD, lr, bc1, bc2);
         push_adam(o, o->bd1, o->dbd1, o->mbd1, o->vbd1, o->HD, lr, bc1, bc2);
-        push_adam(o, o->Wd2, o->dWd2, o->mWd2, o->vWd2, o->HD * o->PIXP, lr, bc1, bc2);
-        push_adam(o, o->bd2, o->dbd2, o->mbd2, o->vbd2, o->PIXP, lr, bc1, bc2);
+        push_adam(o, o->Wd2, o->dWd2, o->mWd2, o->vWd2, o->HD * o->PDP, lr, bc1, bc2);
+        push_adam(o, o->bd2, o->dbd2, o->mbd2, o->vbd2, o->PDP, lr, bc1, bc2);
     }
     for (int l = 0; l < o->depth; l++) {
         Block* b = &o->L[l];
@@ -482,8 +533,9 @@ static void backward(VIT* o, int n, float lr, int step) {
     if (o->mode == 0) {
         cast_w(o, o->Wh, o->WhTH, c->DP, c->NCP);
     } else {
-        cast_w(o, o->Wd1, o->Wd1TH, c->DP, o->HD);
-        cast_w(o, o->Wd2, o->Wd2TH, o->HD, o->PIXP);
+        cast_w(o, o->Wlat, o->WlatTH, c->DP, o->LATP);
+        cast_w(o, o->Wd1, o->Wd1TH, o->LATP, o->HD);
+        cast_w(o, o->Wd2, o->Wd2TH, o->HD, o->PDP);
     }
     for (int l = 0; l < o->depth; l++) {
         Block* b = &o->L[l];
@@ -513,10 +565,12 @@ static int fill_sizes(VIT* o, int* sz) {
         sz[n++] = c->DP * c->NCP;     /* Wh */
         sz[n++] = c->NCP;             /* bh */
     } else {
-        sz[n++] = c->DP * o->HD;      /* Wd1 */
+        sz[n++] = c->DP * o->LATP;    /* Wlat */
+        sz[n++] = o->LATP;            /* blat */
+        sz[n++] = o->LATP * o->HD;    /* Wd1 */
         sz[n++] = o->HD;              /* bd1 */
-        sz[n++] = o->HD * o->PIXP;    /* Wd2 */
-        sz[n++] = o->PIXP;            /* bd2 */
+        sz[n++] = o->HD * o->PDP;     /* Wd2 */
+        sz[n++] = o->PDP;             /* bd2 */
     }
     return n;
 }
@@ -570,6 +624,9 @@ static VIT* create_impl(int batch, int depth, int img, int patch,
     c->D = dim; c->DP = pad128(dim); c->H = heads; c->DH = dim / heads;
     c->MLP = mlp; c->NC = nclass; c->NCP = pad128(nclass);
     o->PIX = img * img; o->PIXP = pad128(o->PIX); o->HD = 256;
+    o->LATD = AE_LAT; o->LATP = pad128(AE_LAT); o->NLP = pad128(9 * AE_LAT);
+    o->PDP = pad128(AE_OP * AE_OP);
+    o->loss_n = batch;
 
     cl_platform_id plat; cl_uint np = 0;
     if (pGetPlatformIDs(1, &plat, &np) != 0) return NULL;
@@ -632,6 +689,17 @@ static VIT* create_impl(int batch, int depth, int img, int patch,
     MK(o->k_adam16, "adam16");
     MK(o->k_splitk, "sgemm8h_splitk");
     MK(o->k_skreduce, "splitk_reduce");
+    MK(o->k_reparam, "cls_reparam");
+    MK(o->k_klgrad, "kl_grad");
+    MK(o->k_gptpat, "gather_patch_tok");
+    MK(o->k_scatpat, "scatter_patch_grad");
+    MK(o->k_patpix, "patch_to_pix");
+    MK(o->k_msepat, "mse_grad_patch");
+    MK(o->k_packlat, "pack_latent");
+    MK(o->k_gnbr, "gather_nbr");
+    MK(o->k_bnbr, "back_nbr");
+    MK(o->k_ovg, "overlap_gather");
+    MK(o->k_ovb, "overlap_back");
     MK(o->k_glab, "gather_labels");
 #undef MK
 
@@ -651,26 +719,43 @@ static VIT* create_impl(int batch, int depth, int img, int patch,
     o->WeTH = buf(o, (size_t)c->PD * c->DP * HALF, 0);
     o->WhTH = buf(o, (size_t)c->DP * c->NCP * HALF, 0);
     if (mode == 1) {
-        const int HD = o->HD, PIXP = o->PIXP;
-        o->Wd1 = vec(o, c->DP * HD, &o->dWd1, &o->mWd1, &o->vWd1, 1);
+        const int HD = o->HD, LATP = o->LATP, NLP = o->NLP, PDP = o->PDP;
+        const int MP = B * c->NP;
+        o->Wlat = vec(o, c->DP * LATP, &o->dWlat, &o->mWlat, &o->vWlat, 1);
+        o->blat = vec(o, LATP, &o->dblat, &o->mblat, &o->vblat, 0);
+        o->Wd1 = vec(o, NLP * HD, &o->dWd1, &o->mWd1, &o->vWd1, 1);
         o->bd1 = vec(o, HD, &o->dbd1, &o->mbd1, &o->vbd1, 0);
-        o->Wd2 = vec(o, HD * PIXP, &o->dWd2, &o->mWd2, &o->vWd2, 1);
-        o->bd2 = vec(o, PIXP, &o->dbd2, &o->mbd2, &o->vbd2, 0);
-        o->Wd1TH = buf(o, (size_t)c->DP * HD * HALF, 0);
-        o->Wd2TH = buf(o, (size_t)HD * PIXP * HALF, 0);
-        o->Zd1 = buf(o, (size_t)B * HD * HALF, 0);
-        o->Ad = buf(o, (size_t)B * HD * HALF, 0);
-        o->Gd = buf(o, (size_t)B * HD * HALF, 0);
-        o->GdT = buf(o, (size_t)B * HD * HALF, 0);
-        o->dAd = buf(o, (size_t)B * HD * HALF, 0);
-        o->dAdT = buf(o, (size_t)B * HD * HALF, 0);
-        o->dGd = buf(o, (size_t)B * HD * HALF, 0);
-        o->dHdT = buf(o, (size_t)B * HD * HALF, 0);
-        o->pixOut = buf(o, (size_t)B * PIXP * HALF, 0);
-        o->dPix = buf(o, (size_t)B * PIXP * HALF, 0);
-        o->dPixT = buf(o, (size_t)B * PIXP * HALF, 0);
+        o->Wd2 = vec(o, HD * PDP, &o->dWd2, &o->mWd2, &o->vWd2, 1);
+        o->bd2 = vec(o, PDP, &o->dbd2, &o->mbd2, &o->vbd2, 0);
+        o->WlatTH = buf(o, (size_t)c->DP * LATP * HALF, 0);
+        o->Wd1TH = buf(o, (size_t)NLP * HD * HALF, 0);
+        o->Wd2TH = buf(o, (size_t)HD * PDP * HALF, 0);
+        o->NB = buf(o, (size_t)MP * NLP * HALF, 0);
+        o->NBT = buf(o, (size_t)MP * NLP * HALF, 0);
+        o->dNB = buf(o, (size_t)MP * NLP * HALF, 0);
+        o->Zd1 = buf(o, (size_t)MP * HD * HALF, 0);
+        o->Ad = buf(o, (size_t)MP * HD * HALF, 0);
+        o->Gd = buf(o, (size_t)MP * HD * HALF, 0);
+        o->GdT = buf(o, (size_t)MP * HD * HALF, 0);
+        o->dAd = buf(o, (size_t)MP * HD * HALF, 0);
+        o->dAdT = buf(o, (size_t)MP * HD * HALF, 0);
+        o->dGd = buf(o, (size_t)MP * HD * HALF, 0);
+        o->dHdT = buf(o, (size_t)MP * HD * HALF, 0);
+        o->LAT = buf(o, (size_t)MP * LATP * HALF, 0);
+        o->LATT = buf(o, (size_t)MP * LATP * HALF, 0);
+        o->dLAT = buf(o, (size_t)MP * LATP * HALF, 0);
+        o->dLATT = buf(o, (size_t)MP * LATP * HALF, 0);
+        o->PT = buf(o, (size_t)MP * c->DP * HALF, 0);
+        o->PTT = buf(o, (size_t)MP * c->DP * HALF, 0);
+        o->dPT = buf(o, (size_t)MP * c->DP * HALF, 0);
+        o->patchOut = buf(o, (size_t)MP * PDP * HALF, 0);
+        o->dPatch = buf(o, (size_t)MP * PDP * HALF, 0);
+        o->dPatchT = buf(o, (size_t)MP * PDP * HALF, 0);
         o->xb = buf(o, (size_t)B * o->PIX * 4, 0);
-        o->pixF = buf(o, (size_t)B * PIXP * 4, 0);
+        o->dPix = buf(o, (size_t)B * o->PIXP * HALF, 0);
+        o->dPixT = buf(o, (size_t)B * o->PIXP * HALF, 0);
+        o->pixOut = buf(o, (size_t)B * o->PIXP * HALF, 0);
+        o->pixF = buf(o, (size_t)B * o->PIXP * 4, 0);
     }
 
     o->L = (Block*)calloc((size_t)depth, sizeof(Block));
@@ -719,6 +804,8 @@ static VIT* create_impl(int batch, int depth, int img, int patch,
     o->emb = buf(o, (size_t)B * c->NP * c->DP * HALF, 0);
     o->Yf = buf(o, mdp * HALF, 0); o->YfT = buf(o, mdp * HALF, 0);
     o->CLS = buf(o, (size_t)B * c->DP * HALF, 0); o->CLST = buf(o, (size_t)B * c->DP * HALF, 0);
+    o->ZC = buf(o, (size_t)B * c->DP * HALF, 0);  o->ZCT = buf(o, (size_t)B * c->DP * HALF, 0);
+    o->vae_sigma = 0.0f; o->vae_coef = 0.0f; o->vae_seed = 0;
     o->Zc = buf(o, (size_t)B * c->NCP * HALF, 0);
     o->dZc = buf(o, (size_t)B * c->NCP * HALF, 0);
     o->dZcT = buf(o, (size_t)B * c->NCP * HALF, 0);
@@ -740,7 +827,7 @@ static VIT* create_impl(int batch, int depth, int img, int patch,
     /* 数据 */
     o->Y = buf(o, (size_t)B * 4, 0);
     o->PRED = buf(o, (size_t)B * 4, 0);
-    o->LOSS = buf(o, (size_t)B * 4, 0);
+    o->LOSS = buf(o, (size_t)o->loss_n * 4, 0);
     o->IDX = buf(o, (size_t)B * 4, 0);
     o->IDX0 = buf(o, (size_t)B * 4, 0);
     o->XDIR = buf(o, (size_t)B * c->IMG * c->IMG * 4, 0);
@@ -800,10 +887,12 @@ static int walk_params(VIT* o, float* buf, int write) {
         IO(o->Wh, c->DP * c->NCP);
         IO(o->bh, c->NCP);
     } else {
-        IO(o->Wd1, c->DP * o->HD);
+        IO(o->Wlat, c->DP * o->LATP);
+        IO(o->blat, o->LATP);
+        IO(o->Wd1, o->LATP * o->HD);
         IO(o->bd1, o->HD);
-        IO(o->Wd2, o->HD * o->PIXP);
-        IO(o->bd2, o->PIXP);
+        IO(o->Wd2, o->HD * o->PDP);
+        IO(o->bd2, o->PDP);
     }
 #undef IO
     if (write) {
@@ -811,8 +900,9 @@ static int walk_params(VIT* o, float* buf, int write) {
         if (o->mode == 0) {
             cast_w(o, o->Wh, o->WhTH, c->DP, c->NCP);
         } else {
-            cast_w(o, o->Wd1, o->Wd1TH, c->DP, o->HD);
-            cast_w(o, o->Wd2, o->Wd2TH, o->HD, o->PIXP);
+            cast_w(o, o->Wlat, o->WlatTH, c->DP, o->LATP);
+            cast_w(o, o->Wd1, o->Wd1TH, o->LATP, o->HD);
+            cast_w(o, o->Wd2, o->Wd2TH, o->HD, o->PDP);
         }
         for (int l = 0; l < o->depth; l++) {
             Block* b = &o->L[l];
@@ -867,6 +957,7 @@ static int gather_batch(VIT* o, const int* idx, int n, int with_labels) {
         pEnqueueNDRangeKernel(o->q, o->k_glab, 1, NULL, &g, NULL, 0, NULL, NULL);
     }
     if (o->mode == 1) {
+        /* 整图目标，用于重叠解码的整图 MSE */
         set_i(o->k_gpix, 0, n); set_mem(o->k_gpix, 1, o->IDX);
         set_mem(o->k_gpix, 2, o->XALL); set_mem(o->k_gpix, 3, o->xb);
         size_t gp[2] = {(size_t)n, (size_t)o->PIX};
@@ -904,6 +995,7 @@ __declspec(dllexport) int ocl_vit_predict_idx(void* h, const int* idx, int n, in
 static int upload_direct(VIT* o, const float* x, int n) {
     CFG* c = &o->c;
     if (n != c->B) return -1;
+    o->vae_sigma = 0.0f; o->vae_coef = 0.0f;   /* 推理/重建使用确定性 mu */
     size_t img = (size_t)c->IMG * c->IMG;
     int e = pEnqueueWriteBuffer(o->q, o->XDIR, CL_TRUE, 0, (size_t)n * img * 4, x, 0, NULL, NULL);
     if (e) return e;
@@ -917,6 +1009,9 @@ __declspec(dllexport) int ocl_vit_ae_train_step_idx(void* h, const int* idx, int
                                                     float lr, int step) {
     VIT* o = (VIT*)h;
     if (!o || o->mode != 1 || !o->ds_n || !idx || n != o->c.B) return -1;
+    o->vae_sigma = VAE_SIGMA;
+    o->vae_coef = VAE_BETA / (VAE_SIGMA * VAE_SIGMA);
+    o->vae_seed = (uint32_t)(step + 1);
     gather_batch(o, idx, n, 0);
     backward(o, n, lr, step);
     return 0;
@@ -941,45 +1036,46 @@ __declspec(dllexport) int ocl_vit_ae_recon(void* h, const float* x, int n, float
 
 __declspec(dllexport) int ocl_vit_ae_encode(void* h, const float* x, int n, float* out) {
     VIT* o = (VIT*)h;
-    if (!o || o->mode != 1 || !x || !out || n != o->c.B) return -1;
+    CFG* c = &o->c;
+    if (!o || o->mode != 1 || !x || !out || n != c->B) return -1;
     if (upload_direct(o, x, n) != 0) return -1;
-    int total = n * o->c.DP;
-    h2f_copy(o, o->CLS, o->pixF, total);
+    /* 把每个 patch token 的 LATD 维隐变量打包成 n×NP×LATD 输出。 */
+    int MP = n * c->NP;
+    set_i(o->k_packlat, 0, MP); set_mem(o->k_packlat, 1, o->LAT);
+    set_mem(o->k_packlat, 2, o->pixF);
+    size_t gp[2] = {(size_t)MP, (size_t)o->LATD};
+    pEnqueueNDRangeKernel(o->q, o->k_packlat, 2, NULL, gp, NULL, 0, NULL, NULL);
+    int total = MP * o->LATD;
     pFinish(o->q);
-    float* tmp = (float*)malloc((size_t)total * 4);
-    if (!tmp) return -2;
-    int e = pEnqueueReadBuffer(o->q, o->pixF, CL_TRUE, 0, (size_t)total * 4, tmp, 0, NULL, NULL);
-    if (!e)
-        for (int i = 0; i < n; i++)
-            memcpy(out + (size_t)i * o->c.D, tmp + (size_t)i * o->c.DP, (size_t)o->c.D * 4);
-    free(tmp);
-    return e;
+    return pEnqueueReadBuffer(o->q, o->pixF, CL_TRUE, 0, (size_t)total * 4, out, 0, NULL, NULL);
 }
 
 __declspec(dllexport) int ocl_vit_ae_decode(void* h, const float* z, int n, float* out) {
     VIT* o = (VIT*)h;
     CFG* c = &o->c;
     if (!o || o->mode != 1 || !z || !out || n != c->B) return -1;
-    int B = n, DP = c->DP, D = c->D;
-    _Float16* zh = (_Float16*)calloc((size_t)B * DP, HALF);
-    _Float16* zt = (_Float16*)calloc((size_t)B * DP, HALF);
-    if (!zh || !zt) { free(zh); free(zt); return -2; }
+    int B = n, LATP = o->LATP, LATD = o->LATD, MP = n * c->NP;
+    _Float16* lh = (_Float16*)calloc((size_t)MP * LATP, HALF);
+    if (!lh) return -2;
     for (int i = 0; i < B; i++)
-        for (int d = 0; d < D; d++) {
-            _Float16 v = (_Float16)z[(size_t)i * D + d];
-            zh[(size_t)i * DP + d] = v;
-            zt[(size_t)d * B + i] = v;
-        }
-    pEnqueueWriteBuffer(o->q, o->CLS, CL_TRUE, 0, (size_t)B * DP * HALF, zh, 0, NULL, NULL);
-    pEnqueueWriteBuffer(o->q, o->CLST, CL_TRUE, 0, (size_t)B * DP * HALF, zt, 0, NULL, NULL);
-    free(zh); free(zt);
-    gemm(o, o->CLST, o->Wd1, o->Zd1, B, o->HD, DP);
-    set_i(o->k_geluN, 0, B); set_i(o->k_geluN, 1, o->HD);
+        for (int p = 0; p < c->NP; p++)
+            for (int d = 0; d < LATD; d++)
+                lh[(size_t)(i * c->NP + p) * LATP + d] =
+                    (_Float16)z[(size_t)(i * c->NP + p) * LATD + d];
+    pEnqueueWriteBuffer(o->q, o->LAT, CL_TRUE, 0, (size_t)MP * LATP * HALF, lh, 0, NULL, NULL);
+    free(lh);
+    make_ht(o, o->LAT, o->LATT, MP, LATP);
+    gemm(o, o->LATT, o->Wd1, o->Zd1, MP, o->HD, LATP);
+    set_i(o->k_geluN, 0, MP); set_i(o->k_geluN, 1, o->HD);
     set_mem(o->k_geluN, 2, o->Zd1); set_mem(o->k_geluN, 3, o->bd1);
     set_mem(o->k_geluN, 4, o->Ad); set_mem(o->k_geluN, 5, o->Gd); set_mem(o->k_geluN, 6, o->GdT);
-    size_t gd[2] = {(size_t)B, (size_t)o->HD};
+    size_t gd[2] = {(size_t)MP, (size_t)o->HD};
     pEnqueueNDRangeKernel(o->q, o->k_geluN, 2, NULL, gd, NULL, 0, NULL, NULL);
-    gemm(o, o->GdT, o->Wd2, o->pixOut, B, o->PIXP, o->HD);
+    gemm(o, o->GdT, o->Wd2, o->patchOut, MP, o->PDP, o->HD);
+    set_i(o->k_ovg, 0, B);
+    set_mem(o->k_ovg, 1, o->patchOut); set_mem(o->k_ovg, 2, o->pixOut);
+    size_t gpp[3] = {(size_t)B, (size_t)c->IMG, (size_t)c->IMG};
+    pEnqueueNDRangeKernel(o->q, o->k_ovg, 3, NULL, gpp, NULL, 0, NULL, NULL);
     int total = B * o->PIXP;
     h2f_copy(o, o->pixOut, o->pixF, total);
     pFinish(o->q);
@@ -1016,18 +1112,18 @@ __declspec(dllexport) int ocl_vit_logits(void* h, const float* x, int n, float* 
 __declspec(dllexport) void ocl_vit_reset_loss(void* h) {
     VIT* o = (VIT*)h;
     if (!o) return;
-    zero_buf(o, o->LOSS, (size_t)o->c.B * 4);
+    zero_buf(o, o->LOSS, (size_t)o->loss_n * 4);
 }
 
 __declspec(dllexport) float ocl_vit_read_loss(void* h) {
     VIT* o = (VIT*)h;
     if (!o) return -1.0f;
     pFinish(o->q);
-    float* b = (float*)malloc((size_t)o->c.B * 4);
+    float* b = (float*)malloc((size_t)o->loss_n * 4);
     if (!b) return -1.0f;
-    pEnqueueReadBuffer(o->q, o->LOSS, CL_TRUE, 0, (size_t)o->c.B * 4, b, 0, NULL, NULL);
+    pEnqueueReadBuffer(o->q, o->LOSS, CL_TRUE, 0, (size_t)o->loss_n * 4, b, 0, NULL, NULL);
     double s = 0;
-    for (int i = 0; i < o->c.B; i++) s += b[i];
+    for (int i = 0; i < o->loss_n; i++) s += b[i];
     free(b);
     return (float)s;
 }
@@ -1039,5 +1135,6 @@ __declspec(dllexport) void ocl_vit_config(void* h, int* out) {
     out[4] = o->c.NP; out[5] = o->c.PD; out[6] = o->c.T; out[7] = o->c.D;
     out[8] = o->c.DP; out[9] = o->c.H; out[10] = o->c.DH; out[11] = o->c.MLP;
     out[12] = o->c.NC; out[13] = o->c.NCP;
+    out[14] = o->LATD; out[15] = o->LATP; out[16] = o->PDP;
 }
 

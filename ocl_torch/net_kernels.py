@@ -214,6 +214,28 @@ __kernel void argmaxN_h(const int M, const int N, const int NC,
     pred[i] = bi;
 }
 
+/* 均方误差损失与最后一层梯度（回归/速度场训练用）。每行一个线程，避免竞争。 */
+__kernel void mse_grad_h(const int M, const int N, const int NO,
+                         __global const half *Z, __global const half *b,
+                         __global const float *target, __global half *dz,
+                         __global half *dzT, __global float *loss) {
+    const int i = get_global_id(0);
+    if (i >= M) return;
+    const float scale = 2.0f / (float)(M * NO);
+    float s = 0.0f;
+    for (int c = 0; c < N; c++) {
+        float g = 0.0f;
+        if (c < NO) {
+            float e = (float)Z[i * N + c] + (float)b[c] - target[i * NO + c];
+            g = e * scale;
+            s += e * e;
+        }
+        dz[i * N + c] = (half)g;
+        dzT[c * M + i] = (half)g;
+    }
+    loss[i] += s / (float)NO;
+}
+
 __kernel void adam_buf(const int n, __global half *w, __global const half *g,
                        __global half *m, __global half *v,
                        const float lr, const float b1, const float b2,

@@ -90,10 +90,11 @@ class ViTEngine:
                                                mlp, source.encode("utf-8"))
         if not self._h:
             raise RuntimeError("ocl_vit_create 失败（检查 OpenCL 设备与内核编译）")
-        c = (ctypes.c_int * 14)()
+        c = (ctypes.c_int * 17)()
         load().ocl_vit_config(self._h, c)
         (self.B, self.IMG, self.P, self.G, self.NP, self.PD, self.T,
-         self.D, self.DP, self.H, self.DH, self.MLP, self.NC, self.NCP) = c
+         self.D, self.DP, self.H, self.DH, self.MLP, self.NC, self.NCP,
+         self.LATD, self.LATP, self.PDP) = c
         self.PIX = self.IMG * self.IMG
 
     def num_params(self):
@@ -170,7 +171,7 @@ class ViTEngine:
 
     def ae_encode(self, x):
         x = _f32(x)
-        out = np.zeros((len(x), self.D), np.float32)
+        out = np.zeros((len(x), self.NP * self.LATD), np.float32)
         rc = load().ocl_vit_ae_encode(self._h, _ptr(x), len(x), _ptr(out))
         if rc:
             raise RuntimeError(f"ae_encode 失败: {rc}")
