@@ -1,4 +1,5 @@
-/* 混合精度内核：half 存储/带宽，float 累加；权重与 Adam 状态保持 fp32。 */
+/* 全量 fp16 内核：权重、偏置、梯度、Adam 状态全部 half；
+ * GEMM 与归约内部用 float 累加，标量超参数与损失用 float。 */
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 
 #define BS 128
@@ -128,10 +129,10 @@ void sgemm8hf(const int M, const int N, const int K,
 }
 
 __kernel void bias_relu_t_h(const int M, const int N, __global const half *Z,
-                            __global const float *b, __global half *A, __global half *AT) {
+                            __global const half *b, __global half *A, __global half *AT) {
     const int i = get_global_id(0), j = get_global_id(1);
     if (i >= M || j >= N) return;
-    float v = (float)Z[i * N + j] + b[j];
+    float v = (float)Z[i * N + j] + (float)b[j];
     v = fmax(v, 0.0f);
     const half h = (half)v;
     A[i * N + j] = h;
@@ -139,20 +140,20 @@ __kernel void bias_relu_t_h(const int M, const int N, __global const half *Z,
 }
 
 __kernel void softmax_ce_h(const int M, const int N, const int NC,
-                           __global const half *Z, __global const float *b,
+                           __global const half *Z, __global const half *b,
                            __global const int *labels,
                            __global half *dz, __global half *dzT, __global float *total) {
     const int i = get_global_id(0);
     if (i >= M) return;
     float mx = -1e30f;
-    for (int c = 0; c < NC; c++) mx = fmax(mx, (float)Z[i * N + c] + b[c]);
+    for (int c = 0; c < NC; c++) mx = fmax(mx, (float)Z[i * N + c] + (float)b[c]);
     float s = 0.0f;
-    for (int c = 0; c < NC; c++) s += exp((float)Z[i * N + c] + b[c] - mx);
+    for (int c = 0; c < NC; c++) s += exp((float)Z[i * N + c] + (float)b[c] - mx);
     const int lab = labels[i];
-    total[i] += -((float)Z[i * N + lab] + b[lab] - mx - log(s));
+    total[i] += -((float)Z[i * N + lab] + (float)b[lab] - mx - log(s));
     const float inv = 1.0f / s, scale = 1.0f / (float)M;
     for (int c = 0; c < NC; c++) {
-        float g = (exp((float)Z[i * N + c] + b[c] - mx) * inv - (c == lab ? 1.0f : 0.0f)) * scale;
+        float g = (exp((float)Z[i * N + c] + (float)b[c] - mx) * inv - (c == lab ? 1.0f : 0.0f)) * scale;
         dz[i * N + c] = (half)g;
         dzT[c * M + i] = (half)g;
     }
@@ -165,15 +166,15 @@ __kernel void relu_bwd_h(const int n, __global const half *dA, __global const ha
     if (i < n) dZ[i] = (A[i] > (half)0.0f) ? dA[i] : (half)0.0f;
 }
 
-__kernel void colsum2_h(const int M, const int N1, __global const half *X1, __global float *o1,
-                        const int N2, __global const half *X2, __global float *o2) {
+__kernel void colsum2_h(const int M, const int N1, __global const half *X1, __global half *o1,
+                        const int N2, __global const half *X2, __global half *o2) {
     const int lid = get_local_id(0);
     const int tx = lid & 31, ty = lid >> 5;
     const int g = get_group_id(0);
     const int n1g = (N1 + 31) >> 5;
     __local float part[8][32];
     __global const half *X;
-    __global float *out;
+    __global half *out;
     int N, base;
     if (g < n1g) { X = X1; out = o1; N = N1; base = g << 5; }
     else { X = X2; out = o2; N = N2; base = (g - n1g) << 5; }
@@ -184,24 +185,30 @@ __kernel void colsum2_h(const int M, const int N1, __global const half *X1, __gl
     if (ty == 0) {
         float t = 0.0f;
         for (int k = 0; k < 8; k++) t += part[k][tx];
-        out[base + tx] = t;
+        out[base + tx] = (half)t;
     }
 }
 
-inline void adam_one(__global float *w, __global const float *g, __global float *m,
-                     __global float *v, const int i, const float lr, const float b1,
+/* 全 fp16 Adam：w/g/m 为 half，v 以 sqrt(v) 存 half（扩大可表示动态范围），
+ * 更新量内部 float 计算后写回 half。 */
+inline void adam_one(__global half *w, __global const half *g, __global half *m,
+                     __global half *v, const int i, const float lr, const float b1,
                      const float b2, const float eps, const float bc1, const float bc2) {
-    const float gi = g[i];
-    m[i] = b1 * m[i] + (1.0f - b1) * gi;
-    v[i] = b2 * v[i] + (1.0f - b2) * gi * gi;
-    w[i] -= lr * (m[i] / bc1) / (sqrt(v[i] / bc2) + eps);
+    const float gi = (float)g[i];
+    const float mi = b1 * (float)m[i] + (1.0f - b1) * gi;
+    const float hh = (float)v[i];
+    const float vnew = b2 * hh * hh + (1.0f - b2) * gi * gi;
+    const float hnew = sqrt(vnew);
+    m[i] = (half)mi;
+    v[i] = (half)hnew;
+    w[i] = (half)((float)w[i] - lr * (mi / bc1) / (hnew / sqrt(bc2) + eps));
 }
 
 __kernel void adam4(const int n1, const int n2, const int n3, const int n4,
-                    __global float *w1, __global const float *g1, __global float *m1, __global float *v1,
-                    __global float *w2, __global const float *g2, __global float *m2, __global float *v2,
-                    __global float *w3, __global const float *g3, __global float *m3, __global float *v3,
-                    __global float *w4, __global const float *g4, __global float *m4, __global float *v4,
+                    __global half *w1, __global const half *g1, __global half *m1, __global half *v1,
+                    __global half *w2, __global const half *g2, __global half *m2, __global half *v2,
+                    __global half *w3, __global const half *g3, __global half *m3, __global half *v3,
+                    __global half *w4, __global const half *g4, __global half *m4, __global half *v4,
                     const float lr, const float b1, const float b2, const float eps,
                     const float bc1, const float bc2) {
     int i = get_global_id(0);
@@ -215,13 +222,13 @@ __kernel void adam4(const int n1, const int n2, const int n3, const int n4,
 }
 
 __kernel void argmax10_h(const int M, const int N, const int NC, __global const half *Z,
-                         __global const float *b, __global int *pred) {
+                         __global const half *b, __global int *pred) {
     const int i = get_global_id(0);
     if (i >= M) return;
     float best = -1e30f;
     int bi = 0;
     for (int c = 0; c < NC; c++) {
-        float v = (float)Z[i * N + c] + b[c];
+        float v = (float)Z[i * N + c] + (float)b[c];
         if (v > best) { best = v; bi = c; }
     }
     pred[i] = bi;
@@ -296,7 +303,7 @@ __kernel void vae_kl_sample(const int B, const int D, const int DP, const int Q,
 /* 解码器输出 logits -> sigmoid；列交错并行（步长 CH，合并且访存），前 NC 列算 BCE 梯度。 */
 #define VAE_CHUNK 32
 __kernel void vae_sigmoid_bce(const int B, const int N, const int NC, const int CH,
-                              __global const half *LOGIT, __global const float *b,
+                              __global const half *LOGIT, __global const half *b,
                               __global const half *XH, __global half *XHAT,
                               __global half *dLogit, __global float *loss) {
     const int ch = get_global_id(0), i = get_global_id(1);
@@ -306,7 +313,7 @@ __kernel void vae_sigmoid_bce(const int B, const int N, const int NC, const int 
     for (int j = ch; j < N; j += CH) {
         float p = 0.0f, g = 0.0f;
         if (j < NC) {
-            const float z = (float)LOGIT[i * N + j] + b[j];
+            const float z = (float)LOGIT[i * N + j] + (float)b[j];
             p = 1.0f / (1.0f + exp(-z));
             const float x = (float)XH[i * N + j];
             bce += -(x * log(p + 1e-7f) + (1.0f - x) * log(1.0f - p + 1e-7f));
@@ -320,13 +327,13 @@ __kernel void vae_sigmoid_bce(const int B, const int N, const int NC, const int 
 
 /* 仅前向 sigmoid 输出（用于重建/生成），T 为温度：T>1 提高对比、更锐利。 */
 __kernel void vae_sigmoid_out(const int B, const int N, const int NC, const float T,
-                              __global const half *LOGIT, __global const float *b,
+                              __global const half *LOGIT, __global const half *b,
                               __global half *XHAT) {
     const int i = get_global_id(0), j = get_global_id(1);
     if (i >= B || j >= N) return;
     float p = 0.0f;
     if (j < NC) {
-        const float z = (float)LOGIT[i * N + j] + b[j];
+        const float z = (float)LOGIT[i * N + j] + (float)b[j];
         p = 1.0f / (1.0f + exp(-T * z));
     }
     XHAT[i * N + j] = (half)p;
@@ -410,14 +417,14 @@ __kernel void vae_rand_z(const int B, const int D, const int DP,
 /* 一次更新 8 组参数：W1,b1,Wq,bq,W2,b2,W3,b3。 */
 __kernel void adam8(const int n1, const int n2, const int n3, const int n4,
                     const int n5, const int n6, const int n7, const int n8,
-                    __global float *w1, __global float *g1, __global float *m1, __global float *v1,
-                    __global float *w2, __global float *g2, __global float *m2, __global float *v2,
-                    __global float *w3, __global float *g3, __global float *m3, __global float *v3,
-                    __global float *w4, __global float *g4, __global float *m4, __global float *v4,
-                    __global float *w5, __global float *g5, __global float *m5, __global float *v5,
-                    __global float *w6, __global float *g6, __global float *m6, __global float *v6,
-                    __global float *w7, __global float *g7, __global float *m7, __global float *v7,
-                    __global float *w8, __global float *g8, __global float *m8, __global float *v8,
+                    __global half *w1, __global const half *g1, __global half *m1, __global half *v1,
+                    __global half *w2, __global const half *g2, __global half *m2, __global half *v2,
+                    __global half *w3, __global const half *g3, __global half *m3, __global half *v3,
+                    __global half *w4, __global const half *g4, __global half *m4, __global half *v4,
+                    __global half *w5, __global const half *g5, __global half *m5, __global half *v5,
+                    __global half *w6, __global const half *g6, __global half *m6, __global half *v6,
+                    __global half *w7, __global const half *g7, __global half *m7, __global half *v7,
+                    __global half *w8, __global const half *g8, __global half *m8, __global half *v8,
                     const float lr, const float b1, const float b2, const float eps,
                     const float bc1, const float bc2) {
     int i = get_global_id(0);

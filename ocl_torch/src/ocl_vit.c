@@ -66,8 +66,8 @@ typedef struct {
 } CFG;
 
 typedef struct {
-    /* 线性层：0 Wq 1 Wk 2 Wv 3 Wo 4 W1 5 W2 */
-    cl_mem W[6], b[6], WH[6], WTH[6], dW[6], db[6], mW[6], vW[6], mb[6], vb[6];
+    /* 线性层：0 Wq 1 Wk 2 Wv 3 Wo 4 W1 5 W2（fp16 主权重/梯度/Adam） */
+    cl_mem W[6], b[6], WTH[6], dW[6], db[6], mW[6], vW[6], mb[6], vb[6];
     int rows[6], cols[6], bn[6];
     /* LayerNorm: 0 ln1g 1 ln1b 2 ln2g 3 ln2b */
     cl_mem ln[4], dln[4], mln[4], vln[4];
@@ -86,17 +86,17 @@ typedef struct {
     cl_kernel k_gpix, k_mse, k_geluN, k_gelubN;
     /* 自编码器模式 */
     int mode, PIX, PIXP, HD;
-    cl_mem Wd1, bd1, Wd2, bd2, Wd1H, Wd1TH, Wd2H, Wd2TH;
+    cl_mem Wd1, bd1, Wd2, bd2, Wd1TH, Wd2TH;
     cl_mem dWd1, dbd1, dWd2, dbd2, mWd1, vWd1, mbd1, vbd1, mWd2, vWd2, mbd2, vbd2;
     cl_mem Zd1, Ad, Gd, GdT, dAd, dAdT, dGd, dHdT, dPix, dPixT, pixOut, xb, pixF;
     cl_kernel k_colsum, k_softmax, k_argmax, k_adam, k_glab;
     Block *L;
     int depth;
     /* patch / 位置 */
-    cl_mem We, be, WeH, WeTH, dWe, dbe, mWe, vWe, mbe, vbe;
+    cl_mem We, be, WeTH, dWe, dbe, mWe, vWe, mbe, vbe;
     cl_mem cls, pos, dcls, dpos, mcls, vcls, mpos, vpos;
     /* head */
-    cl_mem Wh, bh, WhH, WhTH, dWh, dbh, mWh, vWh, mbh, vbh;
+    cl_mem Wh, bh, WhTH, dWh, dbh, mWh, vWh, mbh, vbh;
     /* final LN */
     cl_mem lng, lnb, dlng, dlnb, mlng, vlnb, mlng2, vlnb2;
     cl_mem meanF, rstdF;
@@ -115,7 +115,7 @@ typedef struct {
 static cl_mem buf(VIT* o, size_t bytes, int zero) {
     cl_int e; cl_mem m = pCreateBuffer(o->ctx, CL_MEM_READ_WRITE, (cl_ulong)bytes, NULL, &e);
     if (e != 0) return NULL;
-    if (zero) { float z = 0.0f; pEnqueueFillBuffer(o->q, m, &z, sizeof(float), 0, bytes, 0, NULL, NULL); }
+    if (zero) { unsigned char z = 0; pEnqueueFillBuffer(o->q, m, &z, 1, 0, bytes, 0, NULL, NULL); }
     return m;
 }
 static void set_mem(cl_kernel k, cl_uint i, cl_mem m) { pSetKernelArg(k, i, sizeof(cl_mem), &m); }
@@ -150,18 +150,16 @@ static void colsum(VIT* o, int M, int N, cl_mem X, cl_mem out) {    set_i(o->k_c
     size_t g = (size_t)(N / 32) * 256, l = 256;
     pEnqueueNDRangeKernel(o->q, o->k_colsum, 1, NULL, &g, &l, 0, NULL, NULL);
 }
-static void cast_w(VIT* o, cl_mem W, cl_mem WH, cl_mem WTH, int rows, int cols) {
-    set_i(o->k_split, 0, rows); set_i(o->k_split, 1, cols);
-    set_mem(o->k_split, 2, W); set_mem(o->k_split, 3, WH); set_mem(o->k_split, 4, WTH);
-    size_t g[2] = {(size_t)rows, (size_t)cols};
-    pEnqueueNDRangeKernel(o->q, o->k_split, 2, NULL, g, NULL, 0, NULL, NULL);
+static void cast_w(VIT* o, cl_mem W, cl_mem WTH, int rows, int cols) {
+    /* 主权重已是 half，只需生成 half 转置副本。 */
+    make_ht(o, W, WTH, rows, cols);
 }
 static void adam(VIT* o, cl_mem w, cl_mem g, cl_mem m, cl_mem v, int n,
                  float lr, float bc1, float bc2) {
     set_i(o->k_adam, 0, n); set_mem(o->k_adam, 1, w); set_mem(o->k_adam, 2, g);
     set_mem(o->k_adam, 3, m); set_mem(o->k_adam, 4, v);
     set_f(o->k_adam, 5, lr); set_f(o->k_adam, 6, 0.9f); set_f(o->k_adam, 7, 0.999f);
-    set_f(o->k_adam, 8, 1e-8f); set_f(o->k_adam, 9, bc1); set_f(o->k_adam, 10, bc2);
+    set_f(o->k_adam, 8, 1e-6f); set_f(o->k_adam, 9, bc1); set_f(o->k_adam, 10, bc2);
     size_t gsz = (size_t)((n + 255) / 256 * 256);
     pEnqueueNDRangeKernel(o->q, o->k_adam, 1, NULL, &gsz, NULL, 0, NULL, NULL);
 }
@@ -209,7 +207,7 @@ static void patch_forward(VIT* o, cl_mem src, cl_mem idx, int n) {
     set_mem(o->k_patch, 3, o->Xpatch); set_mem(o->k_patch, 4, o->XpatchT);
     size_t g[2] = {(size_t)M, (size_t)c->PD};
     pEnqueueNDRangeKernel(o->q, o->k_patch, 2, NULL, g, NULL, 0, NULL, NULL);
-    gemm(o, o->XpatchT, o->WeH, o->emb, M, c->DP, c->PD);
+    gemm(o, o->XpatchT, o->We, o->emb, M, c->DP, c->PD);
 }
 
 static void forward(VIT* o, int n) {
@@ -225,23 +223,23 @@ static void forward(VIT* o, int n) {
     for (int l = 0; l < o->depth; l++) {
         Block* b = &o->L[l];
         ln_fwd(o, M, Xin, b->ln[0], b->ln[1], b->mean1, b->rstd1, b->H1, b->H1T);
-        gemm(o, b->H1T, b->WH[0], b->Q, M, c->DP, c->DP);
-        gemm(o, b->H1T, b->WH[1], b->K, M, c->DP, c->DP);
-        gemm(o, b->H1T, b->WH[2], b->V, M, c->DP, c->DP);
+        gemm(o, b->H1T, b->W[0], b->Q, M, c->DP, c->DP);
+        gemm(o, b->H1T, b->W[1], b->K, M, c->DP, c->DP);
+        gemm(o, b->H1T, b->W[2], b->V, M, c->DP, c->DP);
         set_i(o->k_attnf, 0, n); set_mem(o->k_attnf, 1, b->Q); set_mem(o->k_attnf, 2, b->K);
         set_mem(o->k_attnf, 3, b->V); set_mem(o->k_attnf, 4, b->P); set_mem(o->k_attnf, 5, b->O);
         size_t gb = (size_t)n * c->H * 128, lb = 128;
         pEnqueueNDRangeKernel(o->q, o->k_attnf, 1, NULL, &gb, &lb, 0, NULL, NULL);
         make_ht(o, b->O, b->OT, M, c->DP);
-        gemm(o, b->OT, b->WH[3], o->Ztmp, M, c->DP, c->DP);
+        gemm(o, b->OT, b->W[3], o->Ztmp, M, c->DP, c->DP);
         residual(o, M, o->Ztmp, b->b[3], Xin, b->X1);
         ln_fwd(o, M, b->X1, b->ln[2], b->ln[3], b->mean2, b->rstd2, b->H2, b->H2T);
-        gemm(o, b->H2T, b->WH[4], b->Z1, M, c->MLP, c->DP);
+        gemm(o, b->H2T, b->W[4], b->Z1, M, c->MLP, c->DP);
         set_i(o->k_gelu, 0, M); set_mem(o->k_gelu, 1, b->Z1); set_mem(o->k_gelu, 2, b->b[4]);
         set_mem(o->k_gelu, 3, b->A); set_mem(o->k_gelu, 4, b->G); set_mem(o->k_gelu, 5, b->GT);
         size_t gg[2] = {(size_t)M, (size_t)c->MLP};
         pEnqueueNDRangeKernel(o->q, o->k_gelu, 2, NULL, gg, NULL, 0, NULL, NULL);
-        gemm(o, b->GT, b->WH[5], o->Ztmp2, M, c->DP, c->MLP);
+        gemm(o, b->GT, b->W[5], o->Ztmp2, M, c->DP, c->MLP);
         residual(o, M, o->Ztmp2, b->b[5], b->X1, b->X2);
         Xin = b->X2;
     }
@@ -251,16 +249,16 @@ static void forward(VIT* o, int n) {
     size_t gc[2] = {(size_t)n, (size_t)c->DP};
     pEnqueueNDRangeKernel(o->q, o->k_cls, 2, NULL, gc, NULL, 0, NULL, NULL);
     if (o->mode == 0) {
-        gemm(o, o->CLST, o->WhH, o->Zc, n, c->NCP, c->DP);
+        gemm(o, o->CLST, o->Wh, o->Zc, n, c->NCP, c->DP);
     } else {
-        gemm(o, o->CLST, o->Wd1H, o->Zd1, n, o->HD, c->DP);
+        gemm(o, o->CLST, o->Wd1, o->Zd1, n, o->HD, c->DP);
         set_i(o->k_geluN, 0, n); set_i(o->k_geluN, 1, o->HD);
         set_mem(o->k_geluN, 2, o->Zd1); set_mem(o->k_geluN, 3, o->bd1);
         set_mem(o->k_geluN, 4, o->Ad); set_mem(o->k_geluN, 5, o->Gd);
         set_mem(o->k_geluN, 6, o->GdT);
         size_t gd[2] = {(size_t)n, (size_t)o->HD};
         pEnqueueNDRangeKernel(o->q, o->k_geluN, 2, NULL, gd, NULL, 0, NULL, NULL);
-        gemm(o, o->GdT, o->Wd2H, o->pixOut, n, o->PIXP, o->HD);
+        gemm(o, o->GdT, o->Wd2, o->pixOut, n, o->PIXP, o->HD);
     }
 }
 
@@ -282,7 +280,7 @@ static void backward(VIT* o, int n, float lr, int step) {
         set_mem(o->k_softmax, 6, o->dZc); set_mem(o->k_softmax, 7, o->dZcT); set_mem(o->k_softmax, 8, o->LOSS);
         size_t gs = (size_t)n;
         pEnqueueNDRangeKernel(o->q, o->k_softmax, 1, NULL, &gs, NULL, 0, NULL, NULL);
-        gemm_f(o, o->CLST, o->dZc, o->dWh, c->DP, c->NCP, n);
+        gemm(o, o->CLST, o->dZc, o->dWh, c->DP, c->NCP, n);
         colsum(o, n, c->NCP, o->dZc, o->dbh);
         gemm(o, o->dZcT, o->WhTH, o->dCLS, n, c->DP, c->NCP);
     } else {
@@ -290,7 +288,7 @@ static void backward(VIT* o, int n, float lr, int step) {
         set_mem(o->k_mse, 3, o->dPix); set_mem(o->k_mse, 4, o->dPixT); set_mem(o->k_mse, 5, o->LOSS);
         size_t gm[2] = {(size_t)n, (size_t)o->PIXP};
         pEnqueueNDRangeKernel(o->q, o->k_mse, 2, NULL, gm, NULL, 0, NULL, NULL);
-        gemm_f(o, o->Gd, o->dPix, o->dWd2, o->HD, o->PIXP, n);
+        gemm(o, o->Gd, o->dPix, o->dWd2, o->HD, o->PIXP, n);
         colsum(o, n, o->PIXP, o->dPix, o->dbd2);
         gemm(o, o->dPixT, o->Wd2TH, o->dGd, n, o->HD, o->PIXP);
         set_i(o->k_gelubN, 0, n); set_i(o->k_gelubN, 1, o->HD);
@@ -298,7 +296,7 @@ static void backward(VIT* o, int n, float lr, int step) {
         set_mem(o->k_gelubN, 4, o->dAd); set_mem(o->k_gelubN, 5, o->dAdT);
         size_t gb2[2] = {(size_t)n, (size_t)o->HD};
         pEnqueueNDRangeKernel(o->q, o->k_gelubN, 2, NULL, gb2, NULL, 0, NULL, NULL);
-        gemm_f(o, o->CLS, o->dAd, o->dWd1, c->DP, o->HD, n);
+        gemm(o, o->CLS, o->dAd, o->dWd1, c->DP, o->HD, n);
         colsum(o, n, o->HD, o->dAd, o->dbd1);
         gemm(o, o->dAdT, o->Wd1TH, o->dCLS, n, c->DP, o->HD);
     }
@@ -317,7 +315,7 @@ static void backward(VIT* o, int n, float lr, int step) {
         cl_mem Xin = (l == 0) ? o->X0 : o->L[l - 1].X2;
         /* fc2 */
         make_ht(o, dY, o->gT, M, c->DP);
-        gemm_f(o, b->G, dY, b->dW[5], c->DP, c->DP, M);
+        gemm(o, b->G, dY, b->dW[5], c->DP, c->DP, M);
         colsum(o, M, c->DP, dY, b->db[5]);
         gemm(o, o->gT, b->WTH[5], o->gMLP, M, c->MLP, c->DP);
         /* gelu */
@@ -326,7 +324,7 @@ static void backward(VIT* o, int n, float lr, int step) {
         size_t gg2[2] = {(size_t)M, (size_t)c->MLP};
         pEnqueueNDRangeKernel(o->q, o->k_gelub, 2, NULL, gg2, NULL, 0, NULL, NULL);
         /* fc1 */
-        gemm_f(o, b->H2, o->gMLP2, b->dW[4], c->DP, c->MLP, M);
+        gemm(o, b->H2, o->gMLP2, b->dW[4], c->DP, c->MLP, M);
         colsum(o, M, c->MLP, o->gMLP2, b->db[4]);
         gemm(o, o->gMLP2T, b->WTH[4], o->gC, M, c->DP, c->MLP);
         /* ln2 */
@@ -335,7 +333,7 @@ static void backward(VIT* o, int n, float lr, int step) {
         add_h(o, dY, o->gD, o->gA, (int)mdp);   /* dXmid */
         /* proj */
         make_ht(o, o->gA, o->gT, M, c->DP);
-        gemm_f(o, b->O, o->gA, b->dW[3], c->DP, c->DP, M);
+        gemm(o, b->O, o->gA, b->dW[3], c->DP, c->DP, M);
         colsum(o, M, c->DP, o->gA, b->db[3]);
         gemm(o, o->gT, b->WTH[3], o->gO, M, c->DP, c->DP);
         /* attention 反向 */
@@ -347,14 +345,14 @@ static void backward(VIT* o, int n, float lr, int step) {
         make_ht(o, o->dQ, o->dQT, M, c->DP);
         make_ht(o, o->dK, o->dKT, M, c->DP);
         make_ht(o, o->dV, o->dVT, M, c->DP);
-        gemm_f(o, b->H1, o->dQ, b->dW[0], c->DP, c->DP, M);
+        gemm(o, b->H1, o->dQ, b->dW[0], c->DP, c->DP, M);
         colsum(o, M, c->DP, o->dQ, b->db[0]);
         gemm(o, o->dQT, b->WTH[0], o->gC, M, c->DP, c->DP);
-        gemm_f(o, b->H1, o->dK, b->dW[1], c->DP, c->DP, M);
+        gemm(o, b->H1, o->dK, b->dW[1], c->DP, c->DP, M);
         colsum(o, M, c->DP, o->dK, b->db[1]);
         gemm(o, o->dKT, b->WTH[1], o->gD, M, c->DP, c->DP);
         add_h(o, o->gC, o->gD, o->gC, (int)mdp);
-        gemm_f(o, b->H1, o->dV, b->dW[2], c->DP, c->DP, M);
+        gemm(o, b->H1, o->dV, b->dW[2], c->DP, c->DP, M);
         colsum(o, M, c->DP, o->dV, b->db[2]);
         gemm(o, o->dVT, b->WTH[2], o->gD, M, c->DP, c->DP);
         add_h(o, o->gC, o->gD, o->gC, (int)mdp);
@@ -407,18 +405,18 @@ static void backward(VIT* o, int n, float lr, int step) {
         }
         for (int k = 0; k < 4; k++) adam(o, b->ln[k], b->dln[k], b->mln[k], b->vln[k], c->D, lr, bc1, bc2);
     }
-    /* 重新生成 half 权重 */
-    cast_w(o, o->We, o->WeH, o->WeTH, c->PD, c->DP);
+    /* 重新生成 half 转置权重 */
+    cast_w(o, o->We, o->WeTH, c->PD, c->DP);
     if (o->mode == 0) {
-        cast_w(o, o->Wh, o->WhH, o->WhTH, c->DP, c->NCP);
+        cast_w(o, o->Wh, o->WhTH, c->DP, c->NCP);
     } else {
-        cast_w(o, o->Wd1, o->Wd1H, o->Wd1TH, c->DP, o->HD);
-        cast_w(o, o->Wd2, o->Wd2H, o->Wd2TH, o->HD, o->PIXP);
+        cast_w(o, o->Wd1, o->Wd1TH, c->DP, o->HD);
+        cast_w(o, o->Wd2, o->Wd2TH, o->HD, o->PIXP);
     }
     for (int l = 0; l < o->depth; l++) {
         Block* b = &o->L[l];
         for (int k = 0; k < 6; k++)
-            cast_w(o, b->W[k], b->WH[k], b->WTH[k], b->rows[k], b->cols[k]);
+            cast_w(o, b->W[k], b->WTH[k], b->rows[k], b->cols[k]);
     }
     pFinish(o->q);
 }
@@ -451,12 +449,37 @@ static int fill_sizes(VIT* o, int* sz) {
     return n;
 }
 
+/* 一个参数组：主权重 w 与梯度/Adam 状态，全部 half。 */
 static cl_mem vec(VIT* o, int n, cl_mem* d, cl_mem* m, cl_mem* v, int zero) {
-    cl_mem w = buf(o, (size_t)n * 4, zero);
-    *d = buf(o, (size_t)n * 4, 1);
-    *m = buf(o, (size_t)n * 4, 1);
-    *v = buf(o, (size_t)n * 4, 1);
+    cl_mem w = buf(o, (size_t)n * HALF, zero);
+    *d = buf(o, (size_t)n * HALF, 1);
+    *m = buf(o, (size_t)n * HALF, 1);
+    *v = buf(o, (size_t)n * HALF, 1);
     return w;
+}
+
+/* 用 half 的 1.0 填充设备缓冲。 */
+static void fill_one_half(VIT* o, cl_mem m, int n) {
+    _Float16 one = (_Float16)1.0f;
+    pEnqueueFillBuffer(o->q, m, &one, sizeof(_Float16), 0, (size_t)n * HALF, 0, NULL, NULL);
+}
+
+/* float 主机数组 -> half 设备缓冲。 */
+static int write_half(VIT* o, cl_mem m, const float* src, int n) {
+    _Float16* t = (_Float16*)malloc((size_t)n * HALF);
+    if (!t) return -1;
+    for (int i = 0; i < n; i++) t[i] = (_Float16)src[i];
+    int e = pEnqueueWriteBuffer(o->q, m, CL_TRUE, 0, (size_t)n * HALF, t, 0, NULL, NULL);
+    free(t);
+    return e;
+}
+static int read_half(VIT* o, cl_mem m, float* dst, int n) {
+    _Float16* t = (_Float16*)malloc((size_t)n * HALF);
+    if (!t) return -1;
+    int e = pEnqueueReadBuffer(o->q, m, CL_TRUE, 0, (size_t)n * HALF, t, 0, NULL, NULL);
+    if (!e) for (int i = 0; i < n; i++) dst[i] = (float)t[i];
+    free(t);
+    return e;
 }
 
 static VIT* create_impl(int batch, int depth, int img, int patch,
@@ -546,16 +569,11 @@ static VIT* create_impl(int batch, int depth, int img, int patch,
     o->cls = vec(o, c->D, &o->dcls, &o->mcls, &o->vcls, 1);
     o->pos = vec(o, c->T * c->D, &o->dpos, &o->mpos, &o->vpos, 1);
     o->lng = vec(o, c->D, &o->dlng, &o->mlng, &o->vlnb, 0);
-    {
-        float one = 1.0f;
-        pEnqueueFillBuffer(o->q, o->lng, &one, sizeof(float), 0, (size_t)c->D * 4, 0, NULL, NULL);
-    }
+    fill_one_half(o, o->lng, c->D);
     o->lnb = vec(o, c->D, &o->dlnb, &o->mlng2, &o->vlnb2, 1);
     o->Wh = vec(o, c->DP * c->NCP, &o->dWh, &o->mWh, &o->vWh, 1);
     o->bh = vec(o, c->NCP, &o->dbh, &o->mbh, &o->vbh, 1);
-    o->WeH = buf(o, (size_t)c->PD * c->DP * HALF, 0);
     o->WeTH = buf(o, (size_t)c->PD * c->DP * HALF, 0);
-    o->WhH = buf(o, (size_t)c->DP * c->NCP * HALF, 0);
     o->WhTH = buf(o, (size_t)c->DP * c->NCP * HALF, 0);
     if (mode == 1) {
         const int HD = o->HD, PIXP = o->PIXP;
@@ -563,9 +581,7 @@ static VIT* create_impl(int batch, int depth, int img, int patch,
         o->bd1 = vec(o, HD, &o->dbd1, &o->mbd1, &o->vbd1, 0);
         o->Wd2 = vec(o, HD * PIXP, &o->dWd2, &o->mWd2, &o->vWd2, 1);
         o->bd2 = vec(o, PIXP, &o->dbd2, &o->mbd2, &o->vbd2, 0);
-        o->Wd1H = buf(o, (size_t)c->DP * HD * HALF, 0);
         o->Wd1TH = buf(o, (size_t)c->DP * HD * HALF, 0);
-        o->Wd2H = buf(o, (size_t)HD * PIXP * HALF, 0);
         o->Wd2TH = buf(o, (size_t)HD * PIXP * HALF, 0);
         o->Zd1 = buf(o, (size_t)B * HD * HALF, 0);
         o->Ad = buf(o, (size_t)B * HD * HALF, 0);
@@ -588,10 +604,7 @@ static VIT* create_impl(int batch, int depth, int img, int patch,
         Block* b = &o->L[l];
         for (int k = 0; k < 4; k++) {
             b->ln[k] = vec(o, c->D, &b->dln[k], &b->mln[k], &b->vln[k], 0);
-            if (k % 2 == 0) {
-                float one = 1.0f;
-                pEnqueueFillBuffer(o->q, b->ln[k], &one, sizeof(float), 0, (size_t)c->D * 4, 0, NULL, NULL);
-            }
+            if (k % 2 == 0) fill_one_half(o, b->ln[k], c->D);
         }
         for (int k = 0; k < 6; k++) {
             int rows = (k == 5) ? c->MLP : c->DP;
@@ -600,7 +613,6 @@ static VIT* create_impl(int batch, int depth, int img, int patch,
             b->bn[k] = (k == 4) ? c->MLP : c->DP;
             b->W[k] = vec(o, rows * cols, &b->dW[k], &b->mW[k], &b->vW[k], 1);
             b->b[k] = vec(o, b->bn[k], &b->db[k], &b->mb[k], &b->vb[k], 1);
-            b->WH[k] = buf(o, (size_t)rows * cols * HALF, 0);
             b->WTH[k] = buf(o, (size_t)rows * cols * HALF, 0);
         }
         b->X1 = buf(o, mdp * HALF, 0); b->X2 = buf(o, mdp * HALF, 0);
@@ -684,10 +696,9 @@ static int walk_params(VIT* o, float* buf, int write) {
     CFG* c = &o->c;
     int off = 0;
 #define IO(M, N) do { \
-        size_t _b = (size_t)(N) * 4; \
-        int _e = write ? pEnqueueWriteBuffer(o->q, (M), CL_TRUE, 0, _b, buf + off, 0, NULL, NULL) \
-                       : pEnqueueReadBuffer(o->q, (M), CL_TRUE, 0, _b, buf + off, 0, NULL, NULL); \
-        if (_e) return _e; off += (N); \
+        int _n = (int)(N); \
+        int _e = write ? write_half(o, (M), buf + off, _n) : read_half(o, (M), buf + off, _n); \
+        if (_e) return _e; off += _n; \
     } while (0)
     IO(o->We, c->PD * c->DP);
     IO(o->be, c->DP);
@@ -711,17 +722,17 @@ static int walk_params(VIT* o, float* buf, int write) {
     }
 #undef IO
     if (write) {
-        cast_w(o, o->We, o->WeH, o->WeTH, c->PD, c->DP);
+        cast_w(o, o->We, o->WeTH, c->PD, c->DP);
         if (o->mode == 0) {
-            cast_w(o, o->Wh, o->WhH, o->WhTH, c->DP, c->NCP);
+            cast_w(o, o->Wh, o->WhTH, c->DP, c->NCP);
         } else {
-            cast_w(o, o->Wd1, o->Wd1H, o->Wd1TH, c->DP, o->HD);
-            cast_w(o, o->Wd2, o->Wd2H, o->Wd2TH, o->HD, o->PIXP);
+            cast_w(o, o->Wd1, o->Wd1TH, c->DP, o->HD);
+            cast_w(o, o->Wd2, o->Wd2TH, o->HD, o->PIXP);
         }
         for (int l = 0; l < o->depth; l++) {
             Block* b = &o->L[l];
             for (int k = 0; k < 6; k++)
-                cast_w(o, b->W[k], b->WH[k], b->WTH[k], b->rows[k], b->cols[k]);
+                cast_w(o, b->W[k], b->WTH[k], b->rows[k], b->cols[k]);
         }
         pFinish(o->q);
     }
@@ -877,13 +888,13 @@ __declspec(dllexport) int ocl_vit_ae_decode(void* h, const float* z, int n, floa
     pEnqueueWriteBuffer(o->q, o->CLS, CL_TRUE, 0, (size_t)B * DP * HALF, zh, 0, NULL, NULL);
     pEnqueueWriteBuffer(o->q, o->CLST, CL_TRUE, 0, (size_t)B * DP * HALF, zt, 0, NULL, NULL);
     free(zh); free(zt);
-    gemm(o, o->CLST, o->Wd1H, o->Zd1, B, o->HD, DP);
+    gemm(o, o->CLST, o->Wd1, o->Zd1, B, o->HD, DP);
     set_i(o->k_geluN, 0, B); set_i(o->k_geluN, 1, o->HD);
     set_mem(o->k_geluN, 2, o->Zd1); set_mem(o->k_geluN, 3, o->bd1);
     set_mem(o->k_geluN, 4, o->Ad); set_mem(o->k_geluN, 5, o->Gd); set_mem(o->k_geluN, 6, o->GdT);
     size_t gd[2] = {(size_t)B, (size_t)o->HD};
     pEnqueueNDRangeKernel(o->q, o->k_geluN, 2, NULL, gd, NULL, 0, NULL, NULL);
-    gemm(o, o->GdT, o->Wd2H, o->pixOut, B, o->PIXP, o->HD);
+    gemm(o, o->GdT, o->Wd2, o->pixOut, B, o->PIXP, o->HD);
     int total = B * o->PIXP;
     h2f_copy(o, o->pixOut, o->pixF, total);
     pFinish(o->q);

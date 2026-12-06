@@ -67,15 +67,15 @@ typedef struct {
     cl_kernel k_f2h, k_f2ht, k_split, k_h2f, k_gemm_h, k_gemm_hf;
     cl_kernel k_br_h, k_rb_h, k_cs_h, k_adam8, k_gather;
     cl_kernel k_kl_s, k_bce, k_kl_b, k_rb_t, k_mu_z, k_rand_z, k_h2ht, k_sig_out;
-    /* fp32 主权重 */
+    /* fp16 主权重 */
     cl_mem W1, b1, Wq, bq, W2, b2, W3, b3;
-    /* Adam 状态 */
+    /* fp16 Adam 状态 */
     cl_mem mW1, vW1, mb1, vb1, mWq, vWq, mbq, vbq;
     cl_mem mW2, vW2, mb2, vb2, mW3, vW3, mb3, vb3;
-    /* 梯度 */
+    /* fp16 梯度 */
     cl_mem dW1, db1, dWq, dbq, dW2, db2, dW3, db3;
-    /* half 权重副本 */
-    cl_mem W1H, WqH, WqTH, W2H, W2TH, W3H, W3TH;
+    /* half 权重转置副本 */
+    cl_mem WqTH, W2TH, W3TH;
     /* half 激活/梯度 */
     cl_mem XH, XTH, Z1H, H1H, H1TH, QH, ZH, ZTH;
     cl_mem Z2H, H2H, H2TH, LOGIT, XHAT, dLOGIT, dLOGITT;
@@ -90,7 +90,7 @@ typedef struct {
 static cl_mem buf(OCL* o, size_t bytes, int zero) {
     cl_int e; cl_mem m = pCreateBuffer(o->ctx, CL_MEM_READ_WRITE, (cl_ulong)bytes, NULL, &e);
     if (e != 0) return NULL;
-    if (zero) { float z = 0.0f; pEnqueueFillBuffer(o->q, m, &z, sizeof(float), 0, bytes, 0, NULL, NULL); }
+    if (zero) { unsigned char z = 0; pEnqueueFillBuffer(o->q, m, &z, 1, 0, bytes, 0, NULL, NULL); }
     return m;
 }
 static void set_mem(cl_kernel k, cl_uint i, cl_mem m) { pSetKernelArg(k, i, sizeof(cl_mem), &m); }
@@ -222,46 +222,70 @@ static void adam(OCL* o, float lr, int step) {
         set_mem(o->k_adam8, a++, mm[i]); set_mem(o->k_adam8, a++, vv[i]);
     }
     set_f(o->k_adam8, a++, lr); set_f(o->k_adam8, a++, 0.9f); set_f(o->k_adam8, a++, 0.999f);
-    set_f(o->k_adam8, a++, 1e-8f); set_f(o->k_adam8, a++, bc1); set_f(o->k_adam8, a++, bc2);
+    set_f(o->k_adam8, a++, 1e-6f); set_f(o->k_adam8, a++, bc1); set_f(o->k_adam8, a++, bc2);
     long total = 0;
     for (int i = 0; i < 8; i++) total += n[i];
     size_t gg = (size_t)((total + 255) / 256 * 256);
     pEnqueueNDRangeKernel(o->q, o->k_adam8, 1, NULL, &gg, NULL, 0, NULL, NULL);
 }
 static void cast_weights(OCL* o) {
-    cast_f2h(o, o->W1, o->W1H, IN_PAD * HID);
-    cast_f2h(o, o->Wq, o->WqH, HID * Q);
-    cast_f2h(o, o->W2, o->W2H, DP * HID);
-    cast_f2h(o, o->W3, o->W3H, HID * IN_PAD);
-    cast_f2h_t(o, o->Wq, o->WqTH, HID, Q);
-    cast_f2h_t(o, o->W2, o->W2TH, DP, HID);
-    cast_f2h_t(o, o->W3, o->W3TH, HID, IN_PAD);
+    /* 仅需 half 转置副本，主权重本身已是 half。 */
+    set_i(o->k_h2ht, 0, HID); set_i(o->k_h2ht, 1, Q);
+    set_mem(o->k_h2ht, 2, o->Wq); set_mem(o->k_h2ht, 3, o->WqTH);
+    size_t gq[2] = {Q, HID}, lq[2] = {16, 16};
+    pEnqueueNDRangeKernel(o->q, o->k_h2ht, 2, NULL, gq, lq, 0, NULL, NULL);
+    set_i(o->k_h2ht, 0, DP); set_i(o->k_h2ht, 1, HID);
+    set_mem(o->k_h2ht, 2, o->W2); set_mem(o->k_h2ht, 3, o->W2TH);
+    size_t g2[2] = {HID, DP}, l2[2] = {16, 16};
+    pEnqueueNDRangeKernel(o->q, o->k_h2ht, 2, NULL, g2, l2, 0, NULL, NULL);
+    set_i(o->k_h2ht, 0, HID); set_i(o->k_h2ht, 1, IN_PAD);
+    set_mem(o->k_h2ht, 2, o->W3); set_mem(o->k_h2ht, 3, o->W3TH);
+    size_t g3[2] = {IN_PAD, HID}, l3[2] = {16, 16};
+    pEnqueueNDRangeKernel(o->q, o->k_h2ht, 2, NULL, g3, l3, 0, NULL, NULL);
+}
+
+/* float 主机数组 -> half 设备缓冲。 */
+static int write_half(OCL* o, cl_mem m, const float* src, int n) {
+    _Float16* t = (_Float16*)malloc((size_t)n * HALF);
+    if (!t) return -1;
+    for (int i = 0; i < n; i++) t[i] = (_Float16)src[i];
+    int e = pEnqueueWriteBuffer(o->q, m, CL_TRUE, 0, (size_t)n * HALF, t, 0, NULL, NULL);
+    free(t);
+    return e;
+}
+static int read_half(OCL* o, cl_mem m, float* dst, int n) {
+    _Float16* t = (_Float16*)malloc((size_t)n * HALF);
+    if (!t) return -1;
+    int e = pEnqueueReadBuffer(o->q, m, CL_TRUE, 0, (size_t)n * HALF, t, 0, NULL, NULL);
+    if (!e) for (int i = 0; i < n; i++) dst[i] = (float)t[i];
+    free(t);
+    return e;
 }
 
 /* ---------- 前向 / 反向 ---------- */
 static void decoder(OCL* o, int n) {
-    gemm_h(o, o->ZTH, o->W2H, o->Z2H, n, HID, DP);
+    gemm_h(o, o->ZTH, o->W2, o->Z2H, n, HID, DP);
     br_h(o, n, HID, o->Z2H, o->b2, o->H2H, o->H2TH);
-    gemm_h(o, o->H2TH, o->W3H, o->LOGIT, n, IN_PAD, HID);
+    gemm_h(o, o->H2TH, o->W3, o->LOGIT, n, IN_PAD, HID);
 }
 static void forward(OCL* o, int n, int use_mu, unsigned seed, float beta) {
-    gemm_h(o, o->XTH, o->W1H, o->Z1H, n, HID, IN_PAD);
+    gemm_h(o, o->XTH, o->W1, o->Z1H, n, HID, IN_PAD);
     br_h(o, n, HID, o->Z1H, o->b1, o->H1H, o->H1TH);
-    gemm_h(o, o->H1TH, o->WqH, o->QH, n, Q, HID);
+    gemm_h(o, o->H1TH, o->Wq, o->QH, n, Q, HID);
     if (use_mu) mu_z(o, n); else kl_sample(o, n, seed, beta);
     decoder(o, n);
 }
 static void backward(OCL* o, int n, float beta) {
-    gemm_hf(o, o->H2H, o->dLOGIT, o->dW3, HID, IN_PAD, n);
+    gemm_h(o, o->H2H, o->dLOGIT, o->dW3, HID, IN_PAD, n);
     gemm_h(o, o->dLOGITT, o->W3TH, o->dH2, n, HID, IN_PAD);
     relu_bwd_t(o, n);
-    gemm_hf(o, o->ZH, o->dPRE2, o->dW2, DP, HID, n);
+    gemm_h(o, o->ZH, o->dPRE2, o->dW2, DP, HID, n);
     gemm_h(o, o->dPRE2T, o->W2TH, o->dZ, n, DP, HID);
     kl_bwd(o, n, beta);
-    gemm_hf(o, o->H1H, o->DQH, o->dWq, HID, Q, n);
+    gemm_h(o, o->H1H, o->DQH, o->dWq, HID, Q, n);
     gemm_h(o, o->DQTH, o->WqTH, o->dH1, n, HID, Q);
     relu_bwd_h1(o, n);
-    gemm_hf(o, o->XH, o->dPRE1, o->dW1, IN_PAD, HID, n);
+    gemm_h(o, o->XH, o->dPRE1, o->dW1, IN_PAD, HID, n);
     colsum2(o, n, HID, o->dPRE1, o->db1, Q, o->DQH, o->dbq);
     colsum2(o, n, HID, o->dPRE2, o->db2, IN_PAD, o->dLOGIT, o->db3);
 }
@@ -341,32 +365,28 @@ __declspec(dllexport) void* ocl_vae_create(int batch, const char* kernels_path) 
     if (!(o->k_sig_out = pCreateKernel(prog, "vae_sigmoid_out", &e))) return NULL;
 
     const size_t B = (size_t)batch;
-    /* 权重 */
-    o->W1 = buf(o, (size_t)IN_PAD * HID * 4, 1);  o->b1 = buf(o, HID * 4, 1);
-    o->Wq = buf(o, (size_t)HID * Q * 4, 1);       o->bq = buf(o, Q * 4, 1);
-    o->W2 = buf(o, (size_t)DP * HID * 4, 1);      o->b2 = buf(o, HID * 4, 1);
-    o->W3 = buf(o, (size_t)HID * IN_PAD * 4, 1);  o->b3 = buf(o, IN_PAD * 4, 1);
-    /* Adam */
-    o->mW1 = buf(o, (size_t)IN_PAD * HID * 4, 1); o->vW1 = buf(o, (size_t)IN_PAD * HID * 4, 1);
-    o->mb1 = buf(o, HID * 4, 1);                  o->vb1 = buf(o, HID * 4, 1);
-    o->mWq = buf(o, (size_t)HID * Q * 4, 1);      o->vWq = buf(o, (size_t)HID * Q * 4, 1);
-    o->mbq = buf(o, Q * 4, 1);                    o->vbq = buf(o, Q * 4, 1);
-    o->mW2 = buf(o, (size_t)DP * HID * 4, 1);     o->vW2 = buf(o, (size_t)DP * HID * 4, 1);
-    o->mb2 = buf(o, HID * 4, 1);                  o->vb2 = buf(o, HID * 4, 1);
-    o->mW3 = buf(o, (size_t)HID * IN_PAD * 4, 1); o->vW3 = buf(o, (size_t)HID * IN_PAD * 4, 1);
-    o->mb3 = buf(o, IN_PAD * 4, 1);               o->vb3 = buf(o, IN_PAD * 4, 1);
-    /* 梯度 */
-    o->dW1 = buf(o, (size_t)IN_PAD * HID * 4, 0); o->db1 = buf(o, HID * 4, 0);
-    o->dWq = buf(o, (size_t)HID * Q * 4, 0);      o->dbq = buf(o, Q * 4, 0);
-    o->dW2 = buf(o, (size_t)DP * HID * 4, 0);     o->db2 = buf(o, HID * 4, 0);
-    o->dW3 = buf(o, (size_t)HID * IN_PAD * 4, 0); o->db3 = buf(o, IN_PAD * 4, 0);
-    /* half 权重 */
-    o->W1H = buf(o, (size_t)IN_PAD * HID * HALF, 0);
-    o->WqH = buf(o, (size_t)HID * Q * HALF, 0);
+    /* 权重（fp16） */
+    o->W1 = buf(o, (size_t)IN_PAD * HID * HALF, 1);  o->b1 = buf(o, HID * HALF, 1);
+    o->Wq = buf(o, (size_t)HID * Q * HALF, 1);       o->bq = buf(o, Q * HALF, 1);
+    o->W2 = buf(o, (size_t)DP * HID * HALF, 1);      o->b2 = buf(o, HID * HALF, 1);
+    o->W3 = buf(o, (size_t)HID * IN_PAD * HALF, 1);  o->b3 = buf(o, IN_PAD * HALF, 1);
+    /* Adam（fp16） */
+    o->mW1 = buf(o, (size_t)IN_PAD * HID * HALF, 1); o->vW1 = buf(o, (size_t)IN_PAD * HID * HALF, 1);
+    o->mb1 = buf(o, HID * HALF, 1);                  o->vb1 = buf(o, HID * HALF, 1);
+    o->mWq = buf(o, (size_t)HID * Q * HALF, 1);      o->vWq = buf(o, (size_t)HID * Q * HALF, 1);
+    o->mbq = buf(o, Q * HALF, 1);                    o->vbq = buf(o, Q * HALF, 1);
+    o->mW2 = buf(o, (size_t)DP * HID * HALF, 1);     o->vW2 = buf(o, (size_t)DP * HID * HALF, 1);
+    o->mb2 = buf(o, HID * HALF, 1);                  o->vb2 = buf(o, HID * HALF, 1);
+    o->mW3 = buf(o, (size_t)HID * IN_PAD * HALF, 1); o->vW3 = buf(o, (size_t)HID * IN_PAD * HALF, 1);
+    o->mb3 = buf(o, IN_PAD * HALF, 1);               o->vb3 = buf(o, IN_PAD * HALF, 1);
+    /* 梯度（fp16） */
+    o->dW1 = buf(o, (size_t)IN_PAD * HID * HALF, 0); o->db1 = buf(o, HID * HALF, 0);
+    o->dWq = buf(o, (size_t)HID * Q * HALF, 0);      o->dbq = buf(o, Q * HALF, 0);
+    o->dW2 = buf(o, (size_t)DP * HID * HALF, 0);     o->db2 = buf(o, HID * HALF, 0);
+    o->dW3 = buf(o, (size_t)HID * IN_PAD * HALF, 0); o->db3 = buf(o, IN_PAD * HALF, 0);
+    /* half 权重转置 */
     o->WqTH = buf(o, (size_t)Q * HID * HALF, 0);
-    o->W2H = buf(o, (size_t)DP * HID * HALF, 0);
     o->W2TH = buf(o, (size_t)HID * DP * HALF, 0);
-    o->W3H = buf(o, (size_t)HID * IN_PAD * HALF, 0);
     o->W3TH = buf(o, (size_t)IN_PAD * HID * HALF, 0);
     /* 激活/梯度 */
     o->XH = buf(o, B * IN_PAD * HALF, 0);   o->XTH = buf(o, (size_t)IN_PAD * B * HALF, 0);
@@ -400,14 +420,14 @@ __declspec(dllexport) int ocl_vae_set_weights(void* h, const float* w1, const fl
     OCL* o = (OCL*)h;
     if (!o) return -1;
     int e = 0;
-    e |= pEnqueueWriteBuffer(o->q, o->W1, CL_TRUE, 0, (size_t)IN_PAD * HID * 4, w1, 0, NULL, NULL);
-    e |= pEnqueueWriteBuffer(o->q, o->b1, CL_TRUE, 0, HID * 4, b1, 0, NULL, NULL);
-    e |= pEnqueueWriteBuffer(o->q, o->Wq, CL_TRUE, 0, (size_t)HID * Q * 4, wq, 0, NULL, NULL);
-    e |= pEnqueueWriteBuffer(o->q, o->bq, CL_TRUE, 0, Q * 4, bq, 0, NULL, NULL);
-    e |= pEnqueueWriteBuffer(o->q, o->W2, CL_TRUE, 0, (size_t)DP * HID * 4, w2, 0, NULL, NULL);
-    e |= pEnqueueWriteBuffer(o->q, o->b2, CL_TRUE, 0, HID * 4, b2, 0, NULL, NULL);
-    e |= pEnqueueWriteBuffer(o->q, o->W3, CL_TRUE, 0, (size_t)HID * IN_PAD * 4, w3, 0, NULL, NULL);
-    e |= pEnqueueWriteBuffer(o->q, o->b3, CL_TRUE, 0, IN_PAD * 4, b3, 0, NULL, NULL);
+    e |= write_half(o, o->W1, w1, IN_PAD * HID);
+    e |= write_half(o, o->b1, b1, HID);
+    e |= write_half(o, o->Wq, wq, HID * Q);
+    e |= write_half(o, o->bq, bq, Q);
+    e |= write_half(o, o->W2, w2, DP * HID);
+    e |= write_half(o, o->b2, b2, HID);
+    e |= write_half(o, o->W3, w3, HID * IN_PAD);
+    e |= write_half(o, o->b3, b3, IN_PAD);
     cast_weights(o);
     pFinish(o->q);
     return e;
@@ -420,14 +440,14 @@ __declspec(dllexport) int ocl_vae_get_weights(void* h, float* w1, float* b1,
     OCL* o = (OCL*)h;
     if (!o) return -1;
     int e = 0;
-    e |= pEnqueueReadBuffer(o->q, o->W1, CL_TRUE, 0, (size_t)IN_PAD * HID * 4, w1, 0, NULL, NULL);
-    e |= pEnqueueReadBuffer(o->q, o->b1, CL_TRUE, 0, HID * 4, b1, 0, NULL, NULL);
-    e |= pEnqueueReadBuffer(o->q, o->Wq, CL_TRUE, 0, (size_t)HID * Q * 4, wq, 0, NULL, NULL);
-    e |= pEnqueueReadBuffer(o->q, o->bq, CL_TRUE, 0, Q * 4, bq, 0, NULL, NULL);
-    e |= pEnqueueReadBuffer(o->q, o->W2, CL_TRUE, 0, (size_t)DP * HID * 4, w2, 0, NULL, NULL);
-    e |= pEnqueueReadBuffer(o->q, o->b2, CL_TRUE, 0, HID * 4, b2, 0, NULL, NULL);
-    e |= pEnqueueReadBuffer(o->q, o->W3, CL_TRUE, 0, (size_t)HID * IN_PAD * 4, w3, 0, NULL, NULL);
-    e |= pEnqueueReadBuffer(o->q, o->b3, CL_TRUE, 0, IN_PAD * 4, b3, 0, NULL, NULL);
+    e |= read_half(o, o->W1, w1, IN_PAD * HID);
+    e |= read_half(o, o->b1, b1, HID);
+    e |= read_half(o, o->Wq, wq, HID * Q);
+    e |= read_half(o, o->bq, bq, Q);
+    e |= read_half(o, o->W2, w2, DP * HID);
+    e |= read_half(o, o->b2, b2, HID);
+    e |= read_half(o, o->W3, w3, HID * IN_PAD);
+    e |= read_half(o, o->b3, b3, IN_PAD);
     return e;
 }
 
@@ -527,9 +547,9 @@ __declspec(dllexport) int ocl_vae_encode_mu(void* h, const float* x, int n, floa
     if (pEnqueueWriteBuffer(o->q, o->X, CL_TRUE, 0, (size_t)n * IN_PAD * 4, o->hx, 0, NULL, NULL)) return -1;
     split_h(o, o->X, n);
     /* 仅编码器：X -> H1 -> Q(mu||logvar) */
-    gemm_h(o, o->XTH, o->W1H, o->Z1H, n, HID, IN_PAD);
+    gemm_h(o, o->XTH, o->W1, o->Z1H, n, HID, IN_PAD);
     br_h(o, n, HID, o->Z1H, o->b1, o->H1H, o->H1TH);
-    gemm_h(o, o->H1TH, o->WqH, o->QH, n, Q, HID);
+    gemm_h(o, o->H1TH, o->Wq, o->QH, n, Q, HID);
     /* half QH -> float，取前 D 列 */
     set_i(o->k_h2f, 0, n * Q);
     set_mem(o->k_h2f, 1, o->QH); set_mem(o->k_h2f, 2, o->XF);

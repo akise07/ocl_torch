@@ -62,13 +62,13 @@ static int load_cl(void) {
 
 typedef struct {
     int in_real, in_pad, out_real, out_pad, act;
-    cl_mem W, b, W_H, W_TH;
+    cl_mem W, b, W_TH;
     cl_mem dW, db, mW, vW, mb, vb;
 } Layer;
 
 typedef struct {
     cl_context ctx; cl_command_queue q;
-    cl_kernel k_f2h, k_h2f, k_split, k_gemm_h, k_gemm_hf;
+    cl_kernel k_f2h, k_h2f, k_split, k_gemm_h, k_gemm_hf, k_h2ht;
     cl_kernel k_gather, k_glab, k_colsum, k_softmax, k_argmax, k_adam;
     int batch, nlayers, in_real, out_real;
     Layer* L;
@@ -85,7 +85,7 @@ typedef struct {
 static cl_mem buf(NET* o, size_t bytes, int zero) {
     cl_int e; cl_mem m = pCreateBuffer(o->ctx, CL_MEM_READ_WRITE, (cl_ulong)bytes, NULL, &e);
     if (e != 0) return NULL;
-    if (zero) { float z = 0.0f; pEnqueueFillBuffer(o->q, m, &z, sizeof(float), 0, bytes, 0, NULL, NULL); }
+    if (zero) { unsigned char z = 0; pEnqueueFillBuffer(o->q, m, &z, 1, 0, bytes, 0, NULL, NULL); }
     return m;
 }
 static void set_mem(cl_kernel k, cl_uint i, cl_mem m) { pSetKernelArg(k, i, sizeof(cl_mem), &m); }
@@ -163,17 +163,39 @@ static void k_adam(NET* o, cl_mem w, cl_mem gr, cl_mem m, cl_mem v, int n,
     set_i(o->k_adam, 0, n); set_mem(o->k_adam, 1, w); set_mem(o->k_adam, 2, gr);
     set_mem(o->k_adam, 3, m); set_mem(o->k_adam, 4, v);
     set_f(o->k_adam, 5, lr); set_f(o->k_adam, 6, 0.9f); set_f(o->k_adam, 7, 0.999f);
-    set_f(o->k_adam, 8, 1e-8f); set_f(o->k_adam, 9, bc1); set_f(o->k_adam, 10, bc2);
+    set_f(o->k_adam, 8, 1e-6f); set_f(o->k_adam, 9, bc1); set_f(o->k_adam, 10, bc2);
     size_t gsz = (size_t)((n + 255) / 256 * 256);
     pEnqueueNDRangeKernel(o->q, o->k_adam, 1, NULL, &gsz, NULL, 0, NULL, NULL);
 }
 
-/* 把 fp32 权重转成 half 行/转置矩阵。 */
+/* 把 half 权重转置成 half 转置矩阵（反向 GEMM 用）。 */
 static void cast_weights(NET* o) {
     for (int i = 0; i < o->nlayers; i++) {
         Layer* L = &o->L[i];
-        k_split(o, L->W, L->W_H, L->W_TH, L->in_pad, L->out_pad);
+        set_i(o->k_h2ht, 0, L->in_pad); set_i(o->k_h2ht, 1, L->out_pad);
+        set_mem(o->k_h2ht, 2, L->W); set_mem(o->k_h2ht, 3, L->W_TH);
+        size_t gt[2] = {(size_t)((L->out_pad + 15) / 16 * 16), (size_t)((L->in_pad + 15) / 16 * 16)};
+        size_t lt[2] = {16, 16};
+        pEnqueueNDRangeKernel(o->q, o->k_h2ht, 2, NULL, gt, lt, 0, NULL, NULL);
     }
+}
+
+/* float 主机数组 -> half 设备缓冲。 */
+static int write_half(NET* o, cl_mem m, const float* src, int n) {
+    _Float16* t = (_Float16*)malloc((size_t)n * HALF);
+    if (!t) return -1;
+    for (int i = 0; i < n; i++) t[i] = (_Float16)src[i];
+    int e = pEnqueueWriteBuffer(o->q, m, CL_TRUE, 0, (size_t)n * HALF, t, 0, NULL, NULL);
+    free(t);
+    return e;
+}
+static int read_half(NET* o, cl_mem m, float* dst, int n) {
+    _Float16* t = (_Float16*)malloc((size_t)n * HALF);
+    if (!t) return -1;
+    int e = pEnqueueReadBuffer(o->q, m, CL_TRUE, 0, (size_t)n * HALF, t, 0, NULL, NULL);
+    if (!e) for (int i = 0; i < n; i++) dst[i] = (float)t[i];
+    free(t);
+    return e;
 }
 
 static void gather_h(NET* o, const int* idx, int n, int need_labels) {
@@ -195,7 +217,7 @@ static void forward_net(NET* o, int n) {
     for (int i = 0; i < o->nlayers; i++) {
         Layer* L = &o->L[i];
         cl_mem inT = (i == 0) ? o->XTH : o->AT[i - 1];
-        k_gemm(o, inT, L->W_H, o->Z[i], n, L->out_pad, L->in_pad);
+        k_gemm(o, inT, L->W, o->Z[i], n, L->out_pad, L->in_pad);
         if (i < o->nlayers - 1) k_act_fwd(o, i, n);
     }
 }
@@ -209,7 +231,7 @@ static void backward_net(NET* o, int n, float lr, int step) {
             k_act_bwd(o, i - 1, n);
         }
         cl_mem prev = (i == 0) ? o->XH : o->A[i - 1];
-        k_gemm_f(o, prev, o->dZ[i], L->dW, L->in_pad, L->out_pad, n);
+        k_gemm(o, prev, o->dZ[i], L->dW, L->in_pad, L->out_pad, n);
         k_colsum(o, n, L->out_pad, o->dZ[i], L->db);
     }
     if (step < 1) step = 1;
@@ -265,6 +287,7 @@ __declspec(dllexport) void* ocl_net_create(int batch, int nlayers, const int* di
     MK(o->k_split, "split_ht");
     MK(o->k_gemm_h, "sgemm8h");
     MK(o->k_gemm_hf, "sgemm8hf");
+    MK(o->k_h2ht, "h2h_t");
     MK(o->k_gather, "gather_rows_ht");
     MK(o->k_glab, "gather_labels");
     MK(o->k_colsum, "colsum_h");
@@ -299,13 +322,12 @@ __declspec(dllexport) void* ocl_net_create(int batch, int nlayers, const int* di
         if ((int)wn > o->maxw) o->maxw = (int)wn;
         if (L->out_pad > o->maxb) o->maxb = L->out_pad;
         if (L->out_pad > o->maxout) o->maxout = L->out_pad;
-        L->W = buf(o, wn * 4, 1);
-        L->b = buf(o, (size_t)L->out_pad * 4, 1);
-        L->dW = buf(o, wn * 4, 0);
-        L->db = buf(o, (size_t)L->out_pad * 4, 0);
-        L->mW = buf(o, wn * 4, 1); L->vW = buf(o, wn * 4, 1);
-        L->mb = buf(o, (size_t)L->out_pad * 4, 1); L->vb = buf(o, (size_t)L->out_pad * 4, 1);
-        L->W_H = buf(o, wn * HALF, 0);
+        L->W = buf(o, wn * HALF, 1);
+        L->b = buf(o, (size_t)L->out_pad * HALF, 1);
+        L->dW = buf(o, wn * HALF, 0);
+        L->db = buf(o, (size_t)L->out_pad * HALF, 0);
+        L->mW = buf(o, wn * HALF, 1); L->vW = buf(o, wn * HALF, 1);
+        L->mb = buf(o, (size_t)L->out_pad * HALF, 1); L->vb = buf(o, (size_t)L->out_pad * HALF, 1);
         L->W_TH = buf(o, wn * HALF, 0);
         size_t an = B * (size_t)L->out_pad;
         o->A[i] = buf(o, an * HALF, 0);
@@ -314,7 +336,7 @@ __declspec(dllexport) void* ocl_net_create(int batch, int nlayers, const int* di
         o->dA[i] = buf(o, an * HALF, 0);
         o->dZ[i] = buf(o, an * HALF, 0);
         o->dZT[i] = buf(o, an * HALF, 0);
-        if (!L->W || !L->b || !L->W_H || !L->W_TH || !o->A[i] || !o->AT[i] || !o->Z[i]
+        if (!L->W || !L->b || !L->W_TH || !o->A[i] || !o->AT[i] || !o->Z[i]
             || !o->dA[i] || !o->dZ[i] || !o->dZT[i]) return NULL;
     }
     /* 隐藏层的特化激活内核（命名 act_fwd_i / act_bwd_i）。 */
@@ -370,8 +392,8 @@ __declspec(dllexport) int ocl_net_set_weights(void* h, const float* wbuf, const 
         memcpy(o->bpad, bbuf + boff, (size_t)L->out_real * 4);
         boff += L->out_real;
         int e = 0;
-        e |= pEnqueueWriteBuffer(o->q, L->W, CL_TRUE, 0, wn * 4, o->wpad, 0, NULL, NULL);
-        e |= pEnqueueWriteBuffer(o->q, L->b, CL_TRUE, 0, (size_t)L->out_pad * 4, o->bpad, 0, NULL, NULL);
+        e |= write_half(o, L->W, o->wpad, (int)wn);
+        e |= write_half(o, L->b, o->bpad, L->out_pad);
         if (e) return e;
     }
     cast_weights(o);
@@ -386,13 +408,13 @@ __declspec(dllexport) int ocl_net_get_weights(void* h, float* wbuf, float* bbuf)
     for (int i = 0; i < o->nlayers; i++) {
         Layer* L = &o->L[i];
         size_t wn = (size_t)L->in_pad * L->out_pad;
-        int e = pEnqueueReadBuffer(o->q, L->W, CL_TRUE, 0, wn * 4, o->wpad, 0, NULL, NULL);
+        int e = read_half(o, L->W, o->wpad, (int)wn);
         if (e) return e;
         for (int r = 0; r < L->in_real; r++)
             memcpy(wbuf + woff + (size_t)r * L->out_real,
                    o->wpad + (size_t)r * L->out_pad, (size_t)L->out_real * 4);
         woff += L->in_real * L->out_real;
-        e = pEnqueueReadBuffer(o->q, L->b, CL_TRUE, 0, (size_t)L->out_pad * 4, o->bpad, 0, NULL, NULL);
+        e = read_half(o, L->b, o->bpad, L->out_pad);
         if (e) return e;
         memcpy(bbuf + boff, o->bpad, (size_t)L->out_real * 4);
         boff += L->out_real;
@@ -482,7 +504,7 @@ __declspec(dllexport) int ocl_net_logits(void* h, const float* x, int n, float* 
     int e = pEnqueueReadBuffer(o->q, o->LOGITS, CL_TRUE, 0, (size_t)n * L->out_pad * 4, z, 0, NULL, NULL);
     if (e) { free(z); return e; }
     float* bp = o->bpad;
-    e = pEnqueueReadBuffer(o->q, L->b, CL_TRUE, 0, (size_t)L->out_pad * 4, bp, 0, NULL, NULL);
+    e = read_half(o, L->b, bp, L->out_pad);
     if (e) { free(z); return e; }
     for (int i = 0; i < n; i++)
         for (int c = 0; c < L->out_real; c++)

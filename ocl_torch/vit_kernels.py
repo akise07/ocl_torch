@@ -50,45 +50,45 @@ __kernel void patch_gather(const int B, __global const int *idx,
 
 /* patch embedding 后拼上 CLS 与位置编码，写出 token 行矩阵与转置。 */
 __kernel void assemble_tokens(const int B, __global const half *emb,
-                              __global const float *cls, __global const float *pos,
-                              __global const float *be,
+                              __global const half *cls, __global const half *pos,
+                              __global const half *be,
                               __global half *X, __global half *XT) {{
     const int row = get_global_id(0), d = get_global_id(1);
     if (row >= B * T || d >= DP) return;
     const int b = row / T, t = row % T;
     half v = (half)0;
     if (d < D) {{
-        float val = pos[t * D + d];
-        val += (t == 0) ? cls[d] : (float)emb[(b * NP + (t - 1)) * DP + d] + be[d];
+        float val = (float)pos[t * D + d];
+        val += (t == 0) ? (float)cls[d] : (float)emb[(b * NP + (t - 1)) * DP + d] + (float)be[d];
         v = (half)val;
     }}
     X[row * DP + d] = v;
     XT[d * (B * T) + row] = v;
 }}
 
-/* CLS / 位置 / patch-embed bias 的梯度。 */
+/* CLS / 位置 / patch-embed bias 的梯度（half）。 */
 __kernel void pos_cls_grad(const int B, __global const half *dX,
-                           __global float *dPos, __global float *dCls,
-                           __global float *dBe) {{
+                           __global half *dPos, __global half *dCls,
+                           __global half *dBe) {{
     const int t = get_global_id(0), d = get_global_id(1);
     if (t >= T || d >= D) return;
     float sp = 0.0f;
     for (int b = 0; b < B; b++) sp += (float)dX[(b * T + t) * DP + d];
-    dPos[t * D + d] = sp;
+    dPos[t * D + d] = (half)sp;
     if (t == 0) {{
         float sc = 0.0f, sb = 0.0f;
         for (int b = 0; b < B; b++) {{
             sc += (float)dX[(b * T) * DP + d];
             for (int tt = 1; tt < T; tt++) sb += (float)dX[(b * T + tt) * DP + d];
         }}
-        dCls[d] = sc; dBe[d] = sb;
+        dCls[d] = (half)sc; dBe[d] = (half)sb;
     }}
 }}
 
 /* LayerNorm 前向：每一行一个工作组（128 线程）。 */
 __kernel __attribute__((reqd_work_group_size(128, 1, 1)))
-void ln_fwd(const int rows, __global const half *X, __global const float *g,
-            __global const float *b, __global float *mean, __global float *rstd,
+void ln_fwd(const int rows, __global const half *X, __global const half *g,
+            __global const half *b, __global float *mean, __global float *rstd,
             __global half *Y, __global half *YT) {{
     const int row = get_group_id(0), lid = get_local_id(0);
     __local float r1[128], r2[128];
@@ -122,14 +122,14 @@ void ln_fwd(const int rows, __global const half *X, __global const float *g,
 /* LayerNorm 反向：输出 dX 与 dX^T。 */
 __kernel __attribute__((reqd_work_group_size(128, 1, 1)))
 void ln_bwd(const int rows, __global const half *dY, __global const half *X,
-            __global const float *g, __global const float *mean,
+            __global const half *g, __global const float *mean,
             __global const float *rstd, __global half *dX, __global half *dXT) {{
     const int row = get_group_id(0), lid = get_local_id(0);
     __local float r1[128], r2[128];
     const float mu = mean[row], rs = rstd[row];
     float mg = 0.0f, mgx = 0.0f;
     for (int d = lid; d < D; d += 128) {{
-        float gy = (float)dY[row * DP + d] * g[d];
+        float gy = (float)dY[row * DP + d] * (float)g[d];
         float xh = ((float)X[row * DP + d] - mu) * rs;
         mg += gy; mgx += gy * xh;
     }}
@@ -142,7 +142,7 @@ void ln_bwd(const int rows, __global const half *dY, __global const half *X,
     mg = r1[0] / D; mgx = r2[0] / D;
     for (int d = lid; d < D; d += 128) {{
         float xh = ((float)X[row * DP + d] - mu) * rs;
-        float dx = rs * ((float)dY[row * DP + d] * g[d] - mg - xh * mgx);
+        float dx = rs * ((float)dY[row * DP + d] * (float)g[d] - mg - xh * mgx);
         dX[row * DP + d] = (half)dx;
         dXT[d * rows + row] = (half)dx;
     }}
@@ -156,7 +156,7 @@ void ln_bwd(const int rows, __global const half *dY, __global const half *X,
 __kernel __attribute__((reqd_work_group_size(128, 1, 1)))
 void ln_param_grad(const int rows, __global const half *dY, __global const half *X,
                    __global const float *mean, __global const float *rstd,
-                   __global float *dG, __global float *dB) {{
+                   __global half *dG, __global half *dB) {{
     const int d = get_group_id(0), lid = get_local_id(0);
     __local float r1[128], r2[128];
     float sg = 0.0f, sb = 0.0f;
@@ -171,7 +171,7 @@ void ln_param_grad(const int rows, __global const half *dY, __global const half 
         if (lid < off) {{ r1[lid] += r1[lid + off]; r2[lid] += r2[lid + off]; }}
         barrier(CLK_LOCAL_MEM_FENCE);
     }}
-    if (lid == 0) {{ dG[d] = r1[0]; dB[d] = r2[0]; }}
+    if (lid == 0) {{ dG[d] = (half)r1[0]; dB[d] = (half)r2[0]; }}
 }}
 
 /* 多头 self-attention 前向：每个 (样本, 头) 一个工作组，写出 softmax 矩阵 P 与 O。 */
@@ -270,11 +270,11 @@ void attn_bwd(const int B, __global const half *Q, __global const half *K,
 
 /* 残差：X1 = Z + bias + X0。 */
 __kernel void residual_add(const int rows, __global const half *Z,
-                           __global const float *bias, __global const half *X0,
+                           __global const half *bias, __global const half *X0,
                            __global half *X1) {{
     const int r = get_global_id(0), d = get_global_id(1);
     if (r >= rows || d >= DP) return;
-    X1[r * DP + d] = (d < D) ? (half)((float)Z[r * DP + d] + bias[d] + (float)X0[r * DP + d])
+    X1[r * DP + d] = (d < D) ? (half)((float)Z[r * DP + d] + (float)bias[d] + (float)X0[r * DP + d])
                              : (half)0;
 }}
 
@@ -287,11 +287,11 @@ __kernel void add_h(const int n, __global const half *a, __global const half *b,
 
 /* GELU(tanh 近似) 前向：A 存 pre-activation，G 与 GT 存激活值。 */
 __kernel void gelu_fwd(const int rows, __global const half *Z,
-                       __global const float *bias, __global half *A,
-                       __global half *G, __global half *GT) {{
+              __global const half *bias, __global half *A,
+              __global half *G, __global half *GT) {{
     const int r = get_global_id(0), d = get_global_id(1);
     if (r >= rows || d >= MLP) return;
-    float x = (float)Z[r * MLP + d] + bias[d];
+    float x = (float)Z[r * MLP + d] + (float)bias[d];
     float c = 0.7978845608f * (x + 0.044715f * x * x * x);
     float y = 0.5f * x * (1.0f + tanh(c));
     A[r * MLP + d] = (half)x;
@@ -334,10 +334,10 @@ __kernel void scatter_cls(const int B, __global const half *dCLS,
 
 /* 输出真实类别 logits。 */
 __kernel void logits_out(const int B, __global const half *Z,
-                         __global const float *b, __global float *out) {{
+                         __global const half *b, __global float *out) {{
     const int i = get_global_id(0), c = get_global_id(1);
     if (i >= B || c >= NC) return;
-    out[i * NC + c] = (float)Z[i * DP + c] + b[c];
+    out[i * NC + c] = (float)Z[i * DP + c] + (float)b[c];
 }}
 
 /* 从 token 梯度中取出 patch 部分（去掉 CLS）。 */
@@ -351,12 +351,12 @@ __kernel void extract_patch_grad(const int B, __global const half *dX,
 
 /* patch embedding 权重梯度：dW[k,d] = sum_r Xpatch[r,k] * dEmb[r,d]。 */
 __kernel void patch_w_grad(const int rows, __global const half *Xp,
-                           __global const half *dE, __global float *dW) {{
+                           __global const half *dE, __global half *dW) {{
     const int k = get_global_id(0), d = get_global_id(1);
     if (k >= PD || d >= DP) return;
     float s = 0.0f;
     for (int r = 0; r < rows; r++) s += (float)Xp[r * PD + k] * (float)dE[r * DP + d];
-    dW[k * DP + d] = s;
+    dW[k * DP + d] = (half)s;
 }}
 
 /* ---- 自编码器（重建/生成）用 ---- */
@@ -394,11 +394,11 @@ __kernel void mse_grad(const int B, __global const half *pix,
 
 /* 通用宽度 GELU（解码器 MLP 用）。 */
 __kernel void gelu_fwd_n(const int rows, const int N, __global const half *Z,
-                         __global const float *bias, __global half *A,
+                         __global const half *bias, __global half *A,
                          __global half *G, __global half *GT) {{
     const int r = get_global_id(0), d = get_global_id(1);
     if (r >= rows || d >= N) return;
-    float x = (float)Z[r * N + d] + bias[d];
+    float x = (float)Z[r * N + d] + (float)bias[d];
     float c = 0.7978845608f * (x + 0.044715f * x * x * x);
     float y = 0.5f * x * (1.0f + tanh(c));
     A[r * N + d] = (half)x;

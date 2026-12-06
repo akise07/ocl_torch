@@ -148,9 +148,22 @@ __kernel void gather_labels(const int n, __global const int *idx,
     if (r < n) dst[r] = src[idx[r]];
 }
 
-/* 对任意列数做按列求和（bias 梯度）：一个工作组处理 32 列。 */
+/* half 16x16 分块转置：R×C -> C×R，双向合并访存。 */
+__kernel void h2h_t(const int R, const int C, __global const half *src, __global half *dst) {
+    __local half tile[16][17];
+    const int lx = get_local_id(0), ly = get_local_id(1);
+    const int x = get_group_id(0) * 16 + lx;
+    const int y = get_group_id(1) * 16 + ly;
+    if (x < C && y < R) tile[ly][lx] = src[y * C + x];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const int x2 = get_group_id(1) * 16 + lx;
+    const int y2 = get_group_id(0) * 16 + ly;
+    if (x2 < R && y2 < C) dst[y2 * R + x2] = tile[lx][ly];
+}
+
+/* 对任意列数做按列求和（bias 梯度）：一个工作组处理 32 列，输出 half。 */
 __kernel void colsum_h(const int M, const int N, __global const half *X,
-                       __global float *out) {
+                       __global half *out) {
     const int lid = get_local_id(0);
     const int tx = lid & 31, ty = lid >> 5;
     const int base = get_group_id(0) << 5;
@@ -162,25 +175,25 @@ __kernel void colsum_h(const int M, const int N, __global const half *X,
     if (ty == 0) {
         float t = 0.0f;
         for (int k = 0; k < 8; k++) t += part[k][tx];
-        out[base + tx] = t;
+        out[base + tx] = (half)t;
     }
 }
 
 __kernel void softmax_ce_h(const int M, const int N, const int NC,
-                           __global const half *Z, __global const float *b,
+                           __global const half *Z, __global const half *b,
                            __global const int *labels,
                            __global half *dz, __global half *dzT, __global float *total) {
     const int i = get_global_id(0);
     if (i >= M) return;
     float mx = -1e30f;
-    for (int c = 0; c < NC; c++) mx = fmax(mx, (float)Z[i * N + c] + b[c]);
+    for (int c = 0; c < NC; c++) mx = fmax(mx, (float)Z[i * N + c] + (float)b[c]);
     float s = 0.0f;
-    for (int c = 0; c < NC; c++) s += exp((float)Z[i * N + c] + b[c] - mx);
+    for (int c = 0; c < NC; c++) s += exp((float)Z[i * N + c] + (float)b[c] - mx);
     const int lab = labels[i];
-    total[i] += -((float)Z[i * N + lab] + b[lab] - mx - log(s));
+    total[i] += -((float)Z[i * N + lab] + (float)b[lab] - mx - log(s));
     const float inv = 1.0f / s, scale = 1.0f / (float)M;
     for (int c = 0; c < NC; c++) {
-        float g = (exp((float)Z[i * N + c] + b[c] - mx) * inv - (c == lab ? 1.0f : 0.0f)) * scale;
+        float g = (exp((float)Z[i * N + c] + (float)b[c] - mx) * inv - (c == lab ? 1.0f : 0.0f)) * scale;
         dz[i * N + c] = (half)g;
         dzT[c * M + i] = (half)g;
     }
@@ -188,29 +201,33 @@ __kernel void softmax_ce_h(const int M, const int N, const int NC,
 }
 
 __kernel void argmaxN_h(const int M, const int N, const int NC,
-                        __global const half *Z, __global const float *b,
+                        __global const half *Z, __global const half *b,
                         __global int *pred) {
     const int i = get_global_id(0);
     if (i >= M) return;
     float best = -1e30f;
     int bi = 0;
     for (int c = 0; c < NC; c++) {
-        float v = (float)Z[i * N + c] + b[c];
+        float v = (float)Z[i * N + c] + (float)b[c];
         if (v > best) { best = v; bi = c; }
     }
     pred[i] = bi;
 }
 
-__kernel void adam_buf(const int n, __global float *w, __global const float *g,
-                       __global float *m, __global float *v,
+__kernel void adam_buf(const int n, __global half *w, __global const half *g,
+                       __global half *m, __global half *v,
                        const float lr, const float b1, const float b2,
                        const float eps, const float bc1, const float bc2) {
     const int i = get_global_id(0);
     if (i >= n) return;
-    const float gi = g[i];
-    m[i] = b1 * m[i] + (1.0f - b1) * gi;
-    v[i] = b2 * v[i] + (1.0f - b2) * gi * gi;
-    w[i] -= lr * (m[i] / bc1) / (sqrt(v[i] / bc2) + eps);
+    const float gi = (float)g[i];
+    const float mi = b1 * (float)m[i] + (1.0f - b1) * gi;
+    const float hh = (float)v[i];
+    const float vnew = b2 * hh * hh + (1.0f - b2) * gi * gi;
+    const float hnew = sqrt(vnew);
+    m[i] = (half)mi;
+    v[i] = (half)hnew;
+    w[i] = (half)((float)w[i] - lr * (mi / bc1) / (hnew / sqrt(bc2) + eps));
 }
 """
 
@@ -237,10 +254,10 @@ def _layer_kernels(i, layer):
     return f"""
 /* 第 {i} 层：Linear({layer.in_dim}->{layer.out_dim}) + {layer.act_name}，N={n} */
 __kernel void act_fwd_{i}(const int M, __global const half *Z,
-                          __global const float *b, __global half *A, __global half *AT) {{
+                          __global const half *b, __global half *A, __global half *AT) {{
     const int i = get_global_id(0), j = get_global_id(1);
     if (i >= M) return;
-    float v = (float)Z[i * {n} + j] + b[j];
+    float v = (float)Z[i * {n} + j] + (float)b[j];
 {fwd_act}    const half h = (half)v;
     A[i * {n} + j] = h;
     AT[j * M + i] = h;

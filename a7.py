@@ -15,7 +15,7 @@ from sklearn.datasets import fetch_olivetti_faces
 from ocl_torch import ViTAE
 
 IMG = 64
-EPOCHS = int(os.getenv("EPOCHS", "500"))
+EPOCHS = int(os.getenv("EPOCHS", "1500"))
 
 
 def save_grid(faces, nrow, path):
