@@ -26,9 +26,10 @@
 from .net import OCLNet
 from .nn import MLP
 from .vae import VAE
+from .vit import ViT, ViTAE
 
-__all__ = ["MLP", "VAE", "OCLNet"]
-__version__ = "0.3.0"
+__all__ = ["MLP", "VAE", "OCLNet", "ViT", "ViTAE"]
+__version__ = "0.5.0"
 
 
 def is_available():
@@ -37,4 +38,4 @@ def is_available():
 
     d = os.path.join(os.path.dirname(__file__), "lib")
     return all(os.path.exists(os.path.join(d, f))
-               for f in ("ocl_mlp.dll", "ocl_vae.dll", "ocl_net.dll"))
+               for f in ("ocl_mlp.dll", "ocl_vae.dll", "ocl_net.dll", "ocl_vit.dll"))

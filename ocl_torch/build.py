@@ -17,6 +17,7 @@ TARGETS = [
     (os.path.join(HERE, "src", "ocl_mlp.c"), os.path.join(LIB_DIR, "ocl_mlp.dll")),
     (os.path.join(HERE, "src", "ocl_vae.c"), os.path.join(LIB_DIR, "ocl_vae.dll")),
     (os.path.join(HERE, "src", "ocl_net.c"), os.path.join(LIB_DIR, "ocl_net.dll")),
+    (os.path.join(HERE, "src", "ocl_vit.c"), os.path.join(LIB_DIR, "ocl_vit.dll")),
 ]
 
 
